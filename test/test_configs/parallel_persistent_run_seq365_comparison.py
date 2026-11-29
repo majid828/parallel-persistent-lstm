@@ -12,7 +12,7 @@ on the two daily basin groups of the manuscript (the basins of Sections 3.2 and 
     snow_pnw        8 snow-influenced Pacific Northwest basins            Section 3.3 basins
 
 3 models x 2 basin groups x 5 seeds = 30 runs. Every run is trained and then tested on the test period. The tables and
-figures are then made with make_seq365_results.py (same folder).
+figures are then made with parallel_persistent_make_seq365_results.py (same folder).
 
 The same in all three models of a basin group: basins, periods, inputs, static attributes, target, sequence length
 (365 days), model size (256 hidden units, output dropout 0.4, forget-gate bias 3), loss (MSE), optimizer (Adam),
@@ -33,17 +33,17 @@ Everything that defines the experiments is in this file: the basins, the seeds, 
 every model. The configs are written to <out-dir>/configs/ so they can be inspected before anything is trained.
 
 Requirements
-  * This repository (majid828/parallel-persistent-lstm, branch parallel-on-v2) installed in the Python that runs this
-    file:  git clone -b parallel-on-v2 https://github.com/majid828/parallel-persistent-lstm.git
+  * This repository (majid828/parallel-persistent-lstm, branch parallel-training) installed in the Python that runs this
+    file:  git clone -b parallel-training https://github.com/majid828/parallel-persistent-lstm.git
            cd parallel-persistent-lstm && pip install -e .
   * CAMELS-US with the daily NLDAS forcing (the nonstationary group uses its Tmean(C) column, as in the manuscript)
 
 Usage
-  python run_seq365_comparison.py --data-dir /mnt/disk1/CAMELS_US --out-dir ~/seq365_comparison --gpus 0 1
-  python run_seq365_comparison.py ... --check-only          # write configs, check code, configs and data; train nothing
-  python run_seq365_comparison.py ... --seeds 555           # a single seed (quick first look)
-  python run_seq365_comparison.py ... --groups snow_pnw     # one basin group only
-  python make_seq365_results.py --out-dir ~/seq365_comparison   # afterwards: tables and figures
+  python parallel_persistent_run_seq365_comparison.py --data-dir /mnt/disk1/CAMELS_US --out-dir ~/seq365_comparison --gpus 0 1
+  python parallel_persistent_run_seq365_comparison.py ... --check-only          # write configs, check code, configs and data; train nothing
+  python parallel_persistent_run_seq365_comparison.py ... --seeds 555           # a single seed (quick first look)
+  python parallel_persistent_run_seq365_comparison.py ... --groups snow_pnw     # one basin group only
+  python parallel_persistent_make_seq365_results.py --out-dir ~/seq365_comparison   # afterwards: tables and figures
 
 Running the same command again continues where it stopped: complete runs (trained to the last epoch, tested, same
 settings and basins) are kept, runs that are trained but not tested are only tested, every other run is trained and
@@ -261,7 +261,7 @@ def updates_per_epoch(group: str, model: str) -> int:
 
 
 # =====================================================================================================================
-# Finding complete runs (also used by make_seq365_results.py)
+# Finding complete runs (also used by parallel_persistent_make_seq365_results.py)
 # =====================================================================================================================
 
 # keys that may differ between machines without changing a result
@@ -551,7 +551,7 @@ def main(argv=None):
         print("  " + line)
     if not code["has_parallel"]:
         sys.exit("\nThe installed neuralhydrology has no parallel persistent strategy. Install this repository, "
-                 "branch parallel-on-v2 (see the top of this file).")
+                 "branch parallel-training (see the top of this file).")
     if code["commit"] is None:
         print("  NOTE: neuralhydrology is not a git checkout, so the code version cannot be recorded.")
     if code["changed_code_files"]:
@@ -601,7 +601,7 @@ def main(argv=None):
           f"{len(jobs) - test_only} to train and test")
     if status_lines:
         print("\n".join(status_lines))
-    results_cmd = f"python {Path(__file__).resolve().parent / 'make_seq365_results.py'} --out-dir {out_dir}"
+    results_cmd = f"python {Path(__file__).resolve().parent / 'parallel_persistent_make_seq365_results.py'} --out-dir {out_dir}"
     if args.check_only or not jobs:
         if not jobs:
             print(f"Nothing to run. Next: {results_cmd}")
