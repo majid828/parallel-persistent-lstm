@@ -10,6 +10,7 @@ on the two daily basin groups of the manuscript (the basins of Sections 3.2 and 
 
     nonstationary  12 nonstationary basins                                Section 3.2 basins
     snow_pnw        8 snow-influenced Pacific Northwest basins            Section 3.3 basins
+    all            every basin of a basin-list file (--basin-file), e.g. all CAMELS basins; only with --groups all
 
 3 models x 2 basin groups x 5 seeds = 30 runs. Every run is trained and then tested on the test period. The tables and
 figures are then made with parallel_persistent_make_seq365_results.py (same folder).
@@ -43,6 +44,8 @@ Usage
   python parallel_persistent_run_seq365_comparison.py ... --check-only          # write configs, check code, configs and data; train nothing
   python parallel_persistent_run_seq365_comparison.py ... --seeds 555           # a single seed (quick first look)
   python parallel_persistent_run_seq365_comparison.py ... --groups snow_pnw     # one basin group only
+  python parallel_persistent_run_seq365_comparison.py ... --groups all --basin-file /mnt/disk1/CAMELS_US/basin_lists/<list>.txt
+                                                     # every basin of that list (basins without data files are left out)
   python parallel_persistent_make_seq365_results.py --out-dir ~/seq365_comparison   # afterwards: tables and figures
 
 Running the same command again continues where it stopped: complete runs (trained to the last epoch, tested, same
@@ -99,7 +102,17 @@ GROUPS = {
         "basins": ["12040500", "12054000", "12056500", "12073500", "12082500", "14138900", "14141500", "14154500"],
         "dynamic_inputs": ["PRCP(mm/day)", "SRAD(W/m2)", "Tmax(C)", "Tmin(C)", "Vp(Pa)"],
     },
+    # Every basin of a basin-list file given with --basin-file (only run with --groups all). The list is copied to
+    # <out-dir>/basin_lists/seq365_all_basins.txt, which later runs and make_seq365_results.py read. Basins without
+    # the files or input columns they need are left out and listed in seq365_all_basins_left_out.txt.
+    "all": {
+        "experiment": "seq365_all",
+        "title": "All basins of the basin-list file",
+        "basins": None,
+        "dynamic_inputs": ["PRCP(mm/day)", "SRAD(W/m2)", "Tmax(C)", "Tmin(C)", "Vp(Pa)"],
+    },
 }
+PAPER_GROUPS = ["nonstationary", "snow_pnw"]     # the default groups
 
 MODEL_ORDER = ["fssts_365", "persistent_homogeneous", "persistent_parallel"]
 MODELS = {
@@ -211,9 +224,9 @@ def run_name(group: str, model: str, seed: int) -> str:
 
 
 def all_runs(groups=None, seeds=None):
-    """(group, model, seed) of every run."""
+    """(group, model, seed) of every run (default: the paper groups)."""
     for group in GROUPS:
-        if groups and group not in groups:
+        if group not in (groups or PAPER_GROUPS):
             continue
         for model in MODEL_ORDER:
             for seed in SEEDS:
@@ -224,6 +237,25 @@ def all_runs(groups=None, seeds=None):
 
 def basin_list_path(out_dir: Path, group: str) -> Path:
     return out_dir / "basin_lists" / f"{GROUPS[group]['experiment']}_basins.txt"
+
+
+def read_basin_file(path: Path) -> list:
+    """Basin ids of a NeuralHydrology basin file (one per line), as 8-digit strings, in file order, no duplicates."""
+    basins = []
+    for line in Path(path).read_text().split():
+        basin = line.strip().zfill(8)
+        if basin and basin not in basins:
+            basins.append(basin)
+    return basins
+
+
+def load_all_group(out_dir: Path) -> bool:
+    """Fill GROUPS["all"]["basins"] from <out-dir>/basin_lists/seq365_all_basins.txt; False if there is no such file."""
+    path = basin_list_path(out_dir, "all")
+    if not path.is_file():
+        return False
+    GROUPS["all"]["basins"] = read_basin_file(path)
+    return True
 
 
 def full_config(group: str, model: str, seed: int, out_dir: Path, data_dir: Path) -> dict:
@@ -312,8 +344,10 @@ def check_run(run_dir: Path, group: str, model: str, seed: int):
         import pickle
         with (test_dir / "test_results.p").open("rb") as fp:
             tested = set(pickle.load(fp))
-    if tested != wanted:
-        return "incomplete", f"tested basins differ (missing {sorted(wanted - tested)}, extra {sorted(tested - wanted)})"
+    # test_results.p is written once the whole test has run; a basin without any usable data in the test period is
+    # left out by NeuralHydrology's tester, so the tested basins may be fewer than the group's, never others.
+    if not tested or not tested <= wanted:
+        return "incomplete", f"tested basins differ (extra {sorted(tested - wanted)})" if tested else "no basin tested"
     return "complete", ""
 
 
@@ -348,6 +382,8 @@ def write_inputs(out_dir: Path, data_dir: Path, runs):
     yaml.width = 4096
     yaml.indent(mapping=2, sequence=4, offset=2)
     for group, spec in GROUPS.items():
+        if spec["basins"] is None:
+            continue
         path = basin_list_path(out_dir, group)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("\n".join(spec["basins"]) + "\n")
@@ -418,31 +454,74 @@ def check_configs(paths: dict) -> list:
     return problems
 
 
-def check_data(data_dir: Path, groups) -> list:
-    """Every basin of every selected group must have the files and input columns its models read."""
+def basin_data_problems(data_dir: Path, group: str) -> dict:
+    """{basin: [problems]} for the basins of a group that lack a file or an input column their models read."""
     import pandas as pd
-    problems = []
     topo = data_dir / "camels_attributes_v2.0" / "camels_topo.txt"
     if not topo.is_file():
-        return [f"CAMELS attributes not found: {topo}"]
+        return {"*": [f"CAMELS attributes not found: {topo}"]}
     known = set(pd.read_csv(topo, sep=";", dtype={"gauge_id": str})["gauge_id"].str.zfill(8))
     forcings = COMMON_SETTINGS["forcings"]
+    forcing_files, flow_files = {}, set()
+    for f in (data_dir / "basin_mean_forcing" / forcings).glob("**/*_forcing_leap.txt"):
+        forcing_files.setdefault(f.name[:8], f)
+    for f in (data_dir / "usgs_streamflow").glob("**/*_streamflow_qc.txt"):
+        flow_files.add(f.name[:8])
+    spec = GROUPS[group]
+    problems = {}
+    for basin in spec["basins"]:
+        found = []
+        if basin not in known:
+            found.append(f"not in {topo.name}")
+        if basin not in forcing_files:
+            found.append(f"no daily {forcings} forcing file")
+        else:
+            with forcing_files[basin].open() as fp:
+                columns = " ".join([next(fp, "") for _ in range(4)][3].split())
+            missing = [c for c in spec["dynamic_inputs"] if c not in columns]
+            if missing:
+                found.append(f"forcing file lacks {missing}")
+        if basin not in flow_files:
+            found.append("no daily streamflow file")
+        if found:
+            problems[basin] = found
+    return problems
+
+
+def check_data(data_dir: Path, groups) -> list:
+    """Every basin of every selected group must have the files and input columns its models read (the all group has
+    already left out its basins without them)."""
+    problems = []
     for group in groups:
-        spec = GROUPS[group]
-        for basin in spec["basins"]:
-            if basin not in known:
-                problems.append(f"{group} {basin}: not in {topo.name}")
-            files = list((data_dir / "basin_mean_forcing" / forcings).glob(f"**/{basin}_*_forcing_leap.txt"))
-            if not files:
-                problems.append(f"{group} {basin}: no daily {forcings} forcing file")
-            else:
-                columns = " ".join(files[0].read_text().splitlines()[3].split())
-                missing = [c for c in spec["dynamic_inputs"] if c not in columns]
-                if missing:
-                    problems.append(f"{group} {basin}: forcing file lacks {missing}")
-            if not list((data_dir / "usgs_streamflow").glob(f"**/{basin}_streamflow_qc.txt")):
-                problems.append(f"{group} {basin}: no daily streamflow file")
+        for basin, found in basin_data_problems(data_dir, group).items():
+            problems += [f"{group} {basin}: {p}" for p in found]
     return sorted(set(problems))
+
+
+def set_all_group(out_dir: Path, data_dir: Path, basin_file: Path):
+    """The all group's basins: from --basin-file (copied to <out-dir>/basin_lists), else from the copy of an earlier
+    run. Basins without the files or input columns they need are left out and listed. Returns (basins, left out)."""
+    if basin_file is not None:
+        GROUPS["all"]["basins"] = read_basin_file(basin_file.expanduser())
+        if not GROUPS["all"]["basins"]:
+            sys.exit(f"{basin_file} lists no basins.")
+    elif not load_all_group(out_dir):
+        sys.exit("--groups all needs --basin-file the first time (later runs reuse "
+                 f"{basin_list_path(out_dir, 'all')}).")
+    problems = basin_data_problems(data_dir, "all")
+    if "*" in problems:
+        sys.exit(problems["*"][0])
+    left_out = {b: p for b, p in problems.items()}
+    GROUPS["all"]["basins"] = [b for b in GROUPS["all"]["basins"] if b not in left_out]
+    path = basin_list_path(out_dir, "all")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(GROUPS["all"]["basins"]) + "\n")
+    note = path.with_name("seq365_all_basins_left_out.txt")
+    if left_out:
+        note.write_text("".join(f"{b}: {'; '.join(p)}\n" for b, p in left_out.items()))
+    elif note.is_file():
+        note.unlink()
+    return GROUPS["all"]["basins"], left_out
 
 
 # =====================================================================================================================
@@ -531,7 +610,11 @@ def main(argv=None):
                         help="where configs, runs, logs and results go (default ./seq365_comparison)")
     parser.add_argument("--gpus", type=int, nargs="+", default=[0], help="GPU ids; -1 = CPU (default 0)")
     parser.add_argument("--runs-per-gpu", type=int, default=1, help="runs at the same time on each GPU (default 1)")
-    parser.add_argument("--groups", nargs="+", choices=list(GROUPS), help="default: both basin groups")
+    parser.add_argument("--groups", nargs="+", choices=list(GROUPS),
+                        help="default: nonstationary and snow_pnw; 'all' needs --basin-file the first time")
+    parser.add_argument("--basin-file", type=Path, default=None,
+                        help="basin-list file (one basin id per line) of the 'all' group, e.g. "
+                             "/mnt/disk1/CAMELS_US/basin_lists/<list>.txt")
     parser.add_argument("--seeds", type=int, nargs="+", choices=SEEDS, help="default: all five")
     parser.add_argument("--check-only", action="store_true", help="write and check everything, train nothing")
     args = parser.parse_args(argv)
@@ -539,9 +622,14 @@ def main(argv=None):
     out_dir = args.out_dir.expanduser().resolve()
     data_dir = args.data_dir.expanduser().resolve()
     runs_dir = out_dir / "runs"
-    groups = args.groups or list(GROUPS)
-    runs = list(all_runs(groups, args.seeds))
+    groups = args.groups or list(PAPER_GROUPS)
     out_dir.mkdir(parents=True, exist_ok=True)
+    left_out = {}
+    if "all" in groups:
+        _, left_out = set_all_group(out_dir, data_dir, args.basin_file)
+    elif args.basin_file is not None:
+        sys.exit("--basin-file is only used with --groups all.")
+    runs = list(all_runs(groups, args.seeds))
 
     print("=" * 100)
     print("Daily seq_length = 365 comparison: FSSTS-LSTM-365 vs persistent LSTM (homogeneous) vs (parallel)")
@@ -563,7 +651,14 @@ def main(argv=None):
     for group in groups:
         spec = GROUPS[group]
         print(f"  {group:14s} {spec['title']}: {len(spec['basins'])} basins; inputs {', '.join(spec['dynamic_inputs'])}")
-        print(f"                 {' '.join(spec['basins'])}")
+        if len(spec["basins"]) <= 20:
+            print(f"                 {' '.join(spec['basins'])}")
+        else:
+            print(f"                 {' '.join(spec['basins'][:8])} ... (all in {basin_list_path(out_dir, group)})")
+        if group == "all" and left_out:
+            print(f"                 left out {len(left_out)} basin(s) without the data they need: "
+                  f"{', '.join(list(left_out)[:10])}{' ...' if len(left_out) > 10 else ''} "
+                  f"(see {basin_list_path(out_dir, group).with_name('seq365_all_basins_left_out.txt')})")
     print("Models (approximate optimizer updates per epoch, and in total):")
     for group in groups:
         parts = []
