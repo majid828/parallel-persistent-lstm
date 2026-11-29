@@ -482,7 +482,20 @@ model is trained and evaluated exactly as in NeuralHydrology.
 -  ``persistent_state_init_file``: Path to a saved-states file. Each basin's evaluation starts from its saved state
    if that state ends one time step before the evaluation stream starts (stand-alone evaluation only).
 
--  ``ablate_state_carry``: True/False. Ablation: start every flattened batch from a zero state.
+-  ``ablate_state_carry``: True/False. Ablation: start every flattened batch (homogeneous strategy) or every window
+   (parallel strategy) from a zero state.
+
+-  ``training_strategy``: ``homogeneous`` (default) or ``parallel``. Homogeneous: every batch holds ``batch_size``
+   consecutive windows of one basin, flattened into one stream (gradient depth ``batch_size * seq_length``).
+   Parallel: every batch holds one window of each of up to ``parallel_persistent_n_basins`` different basins at the
+   same time level, kept as ``[n_basins, seq_length]`` without flattening, with one state per basin (gradient depth
+   ``seq_length``). Requires ``persistent_state: True``.
+
+-  ``parallel_persistent_n_basins``: Maximum number of basins per batch of the parallel strategy (default:
+   ``batch_size``).
+
+-  ``parallel_fill_partial_batches``: True/False (default False). Parallel strategy: if True, the last, partial batch
+   of a time level is topped up with next-level windows of basins that are not yet in it.
 
 -  ``qobs_15min_to_utc``: True/False (default True). Convert USGS 15-min discharge time stamps to UTC with the
    ``tz_cd`` column (``fifteenmin_camels_us`` dataset).

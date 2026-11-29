@@ -190,6 +190,12 @@ class BaseTester(object):
             items.append((i, d[0], d[-1]))
 
         batch_size = int(self.cfg.batch_size)
+        # With carried states the predictions do not depend on this chunking. Only the no-carry ablation does: it
+        # resets the state at every chunk, so a chunk must be what training resets on -- one flattened batch
+        # (homogeneous) or one window (parallel strategy).
+        if bool(getattr(self.cfg, "ablate_state_carry", False)) and bool(getattr(self.cfg, "parallel_persistent",
+                                                                                   False)):
+            batch_size = 1
         batches = contiguous_batches(items, batch_size=batch_size, step=step)
 
         # evaluation drop_last behavior is configurable (default False: every window is evaluated)

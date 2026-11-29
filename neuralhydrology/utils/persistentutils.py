@@ -2,7 +2,8 @@
 
 The persistent-state method (manuscript Sec. 2) requires:
   * single-frequency data split into non-overlapping, chronological segments of length L (Eq. 4-6),
-  * B consecutive segments of one basin flattened into one continuous stream of length T = B*L (Eq. 7-8),
+  * homogeneous strategy: B consecutive segments of one basin flattened into one continuous stream of length
+    T = B*L (Eq. 7-8); parallel strategy: one segment of each of up to B different basins, kept as [B, L],
   * the loss computed over every valid time step of that stream (Eq. 17, 20),
   * basin-specific (h, c) caches that are only carried between segments that are contiguous in time.
 
@@ -58,6 +59,9 @@ def validate_persistent_config(cfg) -> None:
                              "'persistent_state: true' and set 'ablate_state_carry: true'.")
         if bool(getattr(cfg, "ablate_state_carry", False)):
             raise ValueError("'ablate_state_carry' only applies to runs with 'persistent_state: true'.")
+        if bool(getattr(cfg, "parallel_persistent", False)):
+            raise ValueError("'training_strategy: parallel' is a persistent-state strategy and needs "
+                             "'persistent_state: true' and 'model: persistentlstm'.")
         return
 
     errors = []
@@ -89,6 +93,11 @@ def validate_persistent_config(cfg) -> None:
             errors.append(f"'eval_warmup_steps' ({warmup}) must be a multiple of 'seq_length' ({seq_len}) when "
                           f"'eval_warmup_from_preceding_period' is true, so that scoring starts exactly at the "
                           f"period start date.")
+    if bool(getattr(cfg, "parallel_persistent", False)):
+        try:
+            cfg.parallel_persistent_n_basins
+        except (ValueError, TypeError) as err:
+            errors.append(str(err))
     if cfg.persistent_state_init_file is not None and cfg.eval_warmup_from_preceding_period:
         errors.append("'persistent_state_init_file' and 'eval_warmup_from_preceding_period' are mutually exclusive: "
                       "a loaded state already summarizes the history before the period start.")

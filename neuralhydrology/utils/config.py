@@ -22,7 +22,9 @@ class Config(object):
     # config keys since these keys are not properties of the Config class.
     _deprecated_keys = [
         'static_inputs', 'camels_attributes', 'target_variable', 'embedding_hiddens', 'embedding_activation',
-        'embedding_dropout'
+        'embedding_dropout',
+        # parallel persistent strategy, v1 keys that never had an effect (accepted so that old configs still load)
+        'parallel_sequence_sampling', 'basin_state_cache'
     ]
     _metadata_keys = ['package_version', 'commit_hash']
 
@@ -770,121 +772,49 @@ class Config(object):
     def seq_length(self) -> Union[int, Dict[str, int]]:
         return self._get_value_verbose("seq_length")
     # ------------------------------------------------------------------
-    # Persistent LSTM training strategy selection
+    # Persistent-state training strategy: homogeneous (one basin per batch) or parallel (several basins per batch)
     # ------------------------------------------------------------------
-
     @property
     def training_strategy(self) -> str:
+        """Persistent-state training strategy (only used with 'persistent_state: true').
+
+        homogeneous (default)
+            Every batch holds 'batch_size' consecutive windows of ONE basin, flattened into one stream of
+            batch_size * seq_length steps (manuscript Algorithm 1). Gradient depth = batch_size * seq_length.
+        parallel
+            Every batch holds one window of up to 'parallel_persistent_n_basins' DIFFERENT basins at the same time
+            level, kept as [n_basins, seq_length] (no flattening). Every basin carries its own (h, c).
+            Gradient depth = seq_length.
         """
-        Training strategy for Persistent LSTM.
-
-        Options:
-            homogeneous:
-                Original Persistent LSTM implementation.
-
-            parallel:
-                Proposed Parallel Persistent LSTM implementation with
-                multi-basin batches and basin-indexed hidden states.
-        """
-
-        strategy = self._cfg.get(
-            "training_strategy",
-            "homogeneous"
-        )
-
-        valid = [
-            "homogeneous",
-            "parallel"
-        ]
-
+        strategy = str(self._cfg.get("training_strategy", "homogeneous")).lower()
+        valid = ["homogeneous", "parallel"]
         if strategy not in valid:
-            raise ValueError(
-                f"Unknown training_strategy '{strategy}'. "
-                f"Choose one of {valid}."
-            )
-
+            raise ValueError(f"Unknown training_strategy '{strategy}'. Choose one of {valid}.")
         return strategy
 
     @property
     def parallel_persistent(self) -> bool:
-        """ 
-        Backward compatible switch for Parallel Persistent LSTM.
-
-        True when training_strategy is set to parallel.
-        """
+        """True if 'training_strategy' is 'parallel'."""
         return self.training_strategy == "parallel"
+
     @property
     def parallel_persistent_n_basins(self) -> int:
-        """
-        Number of basins processed simultaneously in one
-        Parallel Persistent LSTM batch.
-        """
-
-        n_basins = self._cfg.get(
-            "parallel_persistent_n_basins",
-            self.batch_size
-        )
-
-        if n_basins < 1:
-            raise ValueError(
-                "parallel_persistent_n_basins must be >= 1."
-            )
-
-        return n_basins
-
+        """Maximum number of basins (one window each) in one batch of the parallel strategy. Defaults to batch_size."""
+        n_basins = self._cfg.get("parallel_persistent_n_basins", None)
+        if n_basins is None:
+            n_basins = self.batch_size
+        if isinstance(n_basins, bool) or int(n_basins) != n_basins or int(n_basins) < 1:
+            raise ValueError(f"'parallel_persistent_n_basins' must be a positive integer (got {n_basins}).")
+        return int(n_basins)
 
     @property
-    def parallel_sequence_sampling(self) -> bool:
-        """
-        Enable synchronized sequence-level sampling.
+    def parallel_fill_partial_batches(self) -> bool:
+        """Parallel strategy only. If False (default), every batch holds windows of ONE time level, so the last batch
+        of a level can hold fewer than 'parallel_persistent_n_basins' basins. If True, that last batch is topped up
+        with next-level windows of basins that are not yet in it, so (almost) every batch is full. Chronological order
+        within each basin and one window per basin per batch hold either way."""
+        return bool(self._cfg.get("parallel_fill_partial_batches", False))
 
-        Example:
-
-        Basin A sequence k
-        Basin B sequence k
-        Basin C sequence k
-
-        are processed together.
-        """
-
-        value = self._cfg.get(
-            "parallel_sequence_sampling",
-            self.training_strategy == "parallel"
-        )
-
-        if value and self.training_strategy != "parallel":
-            raise ValueError(
-                "parallel_sequence_sampling requires "
-                "training_strategy='parallel'."
-            )
-
-        return value
-
-
-    @property
-    def basin_state_cache(self) -> bool:
-        """
-        Enable basin-indexed hidden/cell state storage.
-
-        Stores:
-
-            basin_id -> (hidden_state, cell_state, sequence_id)
-
-        Required for Parallel Persistent LSTM.
-        """
-
-        value = self._cfg.get(
-            "basin_state_cache",
-            self.training_strategy == "parallel"
-        )
-
-        if value and self.training_strategy != "parallel":
-            raise ValueError(
-                "basin_state_cache requires "
-                "training_strategy='parallel'."
-            )
-
-        return value
     # ------------------------------------------------------------------
     # Persistent LSTM / sampling options
     # ------------------------------------------------------------------
@@ -948,10 +878,11 @@ class Config(object):
 
     @property
     def ablate_state_carry(self) -> bool:
-        """Ablation switch: if True, every flattened batch starts from a zero state (training and evaluation).
+        """Ablation switch: if True, no (h, c) is carried between batches (training and evaluation).
 
-        Everything else (segments, batch composition, loss, gradient horizon B*L) stays identical, so comparing runs
-        with this switch on and off isolates the effect of carrying (h, c) across batches.
+        Homogeneous strategy: every flattened batch starts from a zero state. Parallel strategy: every window starts
+        from a zero state. Everything else (segments, batch composition, loss, gradient horizon) stays identical, so
+        comparing runs with this switch on and off isolates the effect of carrying (h, c) across batches.
         """
         return self._cfg.get("ablate_state_carry", False)
 

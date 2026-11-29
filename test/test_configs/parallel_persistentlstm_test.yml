@@ -67,6 +67,9 @@ output_dropout: 0.4
 # ----------------------------------------------------------
 # NEW PARALLEL PERSISTENT STRATEGY
 # ----------------------------------------------------------
+# Every batch holds one window of up to parallel_persistent_n_basins DIFFERENT basins
+# at the same time level, kept as [n_basins, seq_length, features] (no flattening).
+# Every basin carries its own (h, c) from one window to its next window.
 
 training_strategy: parallel
 
@@ -74,7 +77,9 @@ persistent_state: true
 
 parallel_persistent_n_basins: 10
 
-basin_state_cache: true
+# false: a batch never mixes time levels (the last batch of a level may hold fewer basins)
+# true:  that last batch is topped up with next-level windows of other basins
+parallel_fill_partial_batches: false
 
 
 
@@ -85,6 +90,8 @@ nan_handling_method: masked
 # ==========================================================
 # Sequence settings
 # ==========================================================
+# Parallel strategy: seq_length IS the gradient depth (truncated BPTT through one window).
+# The homogeneous strategy reaches back batch_size * seq_length steps instead.
 
 seq_length: 2
 

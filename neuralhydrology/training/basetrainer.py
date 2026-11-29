@@ -123,8 +123,8 @@ class BaseTrainer(object):
         self._set_random_seeds()
         self._set_device()
 
-        # Will be created in initialize_training
-        self._basin_batch_sampler: Optional[BasinChronoInterleaveBatchSampler] = None
+        # Will be created in initialize_training (homogeneous or parallel persistent sampler; both have set_epoch)
+        self._basin_batch_sampler: Optional[Sampler] = None
 
     # ------------------------------------------------------------------
     # Helpers for persistent LSTM reshaping and slicing
@@ -187,15 +187,12 @@ class BaseTrainer(object):
     # ------------------------------------------------------------------
     # Build basin -> chronological, time-contiguous batches from the dataset
     # ------------------------------------------------------------------
-    def _build_basin_chrono_batches(self, ds: BaseDataset) -> Dict[int, List[List[int]]]:
-        """Map basin_id -> list of batches (lists of dataset indices) in chronological order.
+    def _collect_basin_windows(self, ds: BaseDataset) -> Dict[int, List[Tuple[int, Any, Any]]]:
+        """Map basin_id -> list of (dataset index, first date, last date) of all windows (one pass over the dataset).
 
-        Each batch holds up to batch_size consecutive segments of one basin that are contiguous in time, so the
-        flattened batch is one continuous stream. A data gap (segments removed because of missing forcing) ends a
-        batch; the trainer then starts the next batch of that basin from a fresh state instead of carrying the state
-        across the gap.
+        Also sets self._persistent_time_step. Used by both persistent strategies (homogeneous and parallel).
         """
-        LOGGER.info("### Building chronological, time-contiguous batches per basin (one pass over dataset) ...")
+        LOGGER.info("### Collecting the dates of all training windows (one pass over dataset) ...")
         basin_to_items: Dict[int, List[Tuple[int, Any, Any]]] = {}
         step = None
         for idx in range(len(ds)):
@@ -218,6 +215,19 @@ class BaseTrainer(object):
             basin_to_items.setdefault(basin_id, []).append((idx, dates[0], dates[-1]))
 
         self._persistent_time_step = step
+        return basin_to_items
+
+    def _build_basin_chrono_batches(self, ds: BaseDataset) -> Dict[int, List[List[int]]]:
+        """Map basin_id -> list of batches (lists of dataset indices) in chronological order.
+
+        Each batch holds up to batch_size consecutive segments of one basin that are contiguous in time, so the
+        flattened batch is one continuous stream. A data gap (segments removed because of missing forcing) ends a
+        batch; the trainer then starts the next batch of that basin from a fresh state instead of carrying the state
+        across the gap.
+        """
+        LOGGER.info("### Building chronological, time-contiguous batches per basin ...")
+        basin_to_items = self._collect_basin_windows(ds)
+        step = self._persistent_time_step
         basin_to_batches = {
             basin_id: contiguous_batches(items, batch_size=self.cfg.batch_size, step=step)
             for basin_id, items in basin_to_items.items()
@@ -227,6 +237,27 @@ class BaseTrainer(object):
         LOGGER.info(f"### {n_segments} segments of {len(basin_to_items)} basins grouped into {n_batches} "
                     f"time-contiguous batches.")
         return basin_to_batches
+
+    def _build_persistent_loader(self, ds: BaseDataset) -> DataLoader:
+        """DataLoader of the homogeneous persistent strategy (one basin per batch, flattened in _train_epoch).
+
+        ParallelPersistentTrainer overrides this method with its multi-basin sampler.
+        """
+        # Persistent across batches of the same basin within an epoch, random interleaving of basins.
+        basin_to_batches = self._build_basin_chrono_batches(ds)
+
+        self._basin_batch_sampler = BasinChronoInterleaveBatchSampler(
+            basin_to_batches=basin_to_batches,
+            seed=self.cfg.seed if self.cfg.seed is not None else 0,
+        )
+        LOGGER.info("### Using BasinChronoInterleaveBatchSampler (interleaved basins, chrono within basin).")
+        # DataLoader uses our sampler; don't enable shuffle here.
+        return DataLoader(
+            ds,
+            batch_sampler=self._basin_batch_sampler,
+            num_workers=self.cfg.num_workers,
+            collate_fn=ds.collate_fn,
+        )
 
     def initialize_training(self):
         """Initialize the training class."""
@@ -241,22 +272,7 @@ class BaseTrainer(object):
         # CORRECT persistent batching
         # ------------------------------------------------------------------
         if self.persistent_state and self.cfg.model.lower() == "persistentlstm":
-            # Persistent across batches of the same basin within an epoch, random interleaving of basins.
-            basin_to_batches = self._build_basin_chrono_batches(ds)
-
-            self._basin_batch_sampler = BasinChronoInterleaveBatchSampler(
-                basin_to_batches=basin_to_batches,
-                seed=self.cfg.seed if self.cfg.seed is not None else 0,
-            )
-
-            # DataLoader uses our sampler; don't enable shuffle here.
-            self.loader = DataLoader(
-                ds,
-                batch_sampler=self._basin_batch_sampler,
-                num_workers=self.cfg.num_workers,
-                collate_fn=ds.collate_fn,
-            )
-            LOGGER.info("### Using BasinChronoInterleaveBatchSampler (interleaved basins, chrono within basin).")
+            self.loader = self._build_persistent_loader(ds)
         else:
             # Original non-persistent training
             self.loader = DataLoader(

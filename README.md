@@ -3,6 +3,8 @@
 
 This code is derived from the open-source NeuralHydrology framework and extends its training workflow by adding persistent hidden- and cell-state handling across sequential hydrological batches. The LSTM carries hydrological memory across non-overlapping, chronological segments of each basin instead of resetting its states for every training sequence.
 
+**This repository (`majid828/parallel-persistent-lstm`) is version 2 plus a second training strategy, the parallel persistent strategy (several basins per batch, no flattening); see [Parallel persistent strategy](#parallel-persistent-strategy).** Everything else, including the default homogeneous strategy, is identical to `majid828/neuralhydrology-persistent-v2`.
+
 **This is version 2 of the repository.** Version 1 (`majid828/neuralhydrology-persistent`, release `v1.0.0`, Zenodo DOI below) is kept unchanged. Version 2 corrects the places where the v1 code did not do what the manuscript describes; see [Changes in version 2](#changes-in-version-2). Results produced with v1 and v2 are not interchangeable.
 
 ---
@@ -64,6 +66,36 @@ Not changed in the code (manuscript wording):
 - `python tools/diagnose_persistent_gaps.py <config>` (needs your data): per-basin segments, contiguous runs, batches and targets for a real configuration.
 
 ---
+
+## Parallel persistent strategy
+
+Set `training_strategy: parallel` (with `persistent_state: true` and `model: persistentlstm`). The default, `training_strategy: homogeneous`, is the method of the manuscript and is unchanged.
+
+| | homogeneous (default) | parallel |
+|---|---|---|
+| One batch | `batch_size` consecutive windows of ONE basin | one window of each of up to `parallel_persistent_n_basins` DIFFERENT basins at the same time level |
+| LSTM input | flattened to `[1, batch_size*seq_length, F]` | kept as `[n_basins, seq_length, F]` (no flattening) |
+| Gradient depth | `batch_size * seq_length` | `seq_length` |
+| State | one `(h, c)` per basin | one `(h, c)` per basin, gathered and scattered row by row |
+
+How the parallel strategy keeps the persistent state correct (`neuralhydrology/training/parallel_sampler.py`, `parallelpersistenttrainer.py`):
+
+- A batch never holds two windows of the same basin, and every basin's windows are processed in chronological order.
+- Time levels are defined by date, not by a window's position in its basin's list, so basins stay aligned in time after a data gap or a later start.
+- A row carries its basin's cached state only if that state ended exactly one time step before the row's window starts; otherwise (first window, gap in the forcing, non-finite state) only that row starts from zero.
+- Windows whose targets are all missing are kept: the state is propagated through them and the masked loss ignores them (as in v2). A batch without any observed target makes no update.
+- The state cache is emptied at the start of every epoch; states are detached after every batch (truncated BPTT).
+- Evaluation is the v2 per-basin continuous evaluation; with carried states its predictions do not depend on the training strategy. With `ablate_state_carry: true`, evaluation resets the state every window, as parallel training does.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `training_strategy` | `homogeneous` | `homogeneous` or `parallel`. |
+| `parallel_persistent_n_basins` | `batch_size` | Maximum number of basins per batch (parallel only). |
+| `parallel_fill_partial_batches` | `false` | `false`: a batch never mixes time levels, so the last batch of a level can be smaller. `true`: that batch is topped up with next-level windows of other basins. |
+
+`seq_length` is the gradient depth of the parallel strategy. To compare it with the homogeneous strategy at the same gradient depth, set the parallel `seq_length` to the homogeneous `batch_size * seq_length`.
+
+Tests: `pytest -q test/test_parallel_persistent.py` (needs PyTorch, no data): sampler rules (one window per basin per batch, chronological order, every window exactly once, levels by date), per-basin outputs equal to one continuous run, row independence, per-row gap resets, non-finite states, configuration guards. Example configuration: `test/test_configs/parallel_persistentlstm_test.yml`.
 
 ## Relationship to NeuralHydrology
 
