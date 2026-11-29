@@ -1,499 +1,144 @@
+"""Batch sampler for the parallel persistent-state strategy (several basins per batch, no flattening)."""
 import logging
 import random
-from typing import Dict, Iterator, List
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
+import numpy as np
 from torch.utils.data import Sampler
-
 
 LOGGER = logging.getLogger(__name__)
 
+# (basin id, dataset index) of one window
+_Window = Tuple[int, int]
 
-class ParallelBasinSequenceBatchSampler(Sampler[List[int]]):
-    """
-    Batch sampler for Parallel Persistent LSTM training.
 
-    At every temporal sequence position, the sampler includes all basins
-    that still have an available sequence at that position.
+class ParallelBasinBatchSampler(Sampler[List[int]]):
+    """Yields mini-batches that hold one window of each of several basins at the same time level.
 
-    Example
-    -------
-    Suppose:
+    The persistent state stays correct because three rules always hold:
 
-        Basin A has 2 sequences
-        Basin B has 4 sequences
-        Basin C has 3 sequences
+    1. A batch holds at most one window per basin, so every row of the batch has its own (h, c).
+    2. The windows of every basin are yielded in chronological order (A1 before A2 before A3).
+    3. Time levels are defined by DATE, not by a window's position in its basin's list: level k holds the windows that
+       start in the k-th block of `window_span` (= seq_length time steps) after the earliest window start. A basin that
+       lost windows (e.g. missing forcing) or starts later therefore stays aligned in time with the other basins.
+       Two windows of one basin never fall into the same level, because windows do not overlap.
 
-    The sampler produces conceptually:
+    Levels are processed in chronological order. Within a level the basins are shuffled (a new order every epoch,
+    reproducible from `seed`) and split into batches of `n_basins_per_batch`.
 
-        Temporal position 0:
-            [A_0, B_0, C_0]
+    fill_partial_batches=False (default): every batch holds windows of one level only, so the last batch of a level can
+    hold fewer basins ("move to level k+1 only after all basins finished level k").
+    fill_partial_batches=True: that last batch is topped up with level k+1 windows of basins that are not in it, and
+    is yielded before any other level k+1 batch. Rules 1-2 still hold; batches are full except near the very end.
 
-        Temporal position 1:
-            [A_1, B_1, C_1]
-
-        Temporal position 2:
-            [B_2, C_2]
-
-        Temporal position 3:
-            [B_3]
-
-    Therefore, longer basins are not truncated to the length of the
-    shortest basin.
-
-    Important properties
-    --------------------
-    1. Temporal ordering is preserved independently for each basin.
-
-    2. Basin order inside each batch is randomly shuffled.
-
-    3. Hidden and cell states must be retrieved and stored using basin
-       identity, not batch position.
-
-    4. Shorter basins become inactive after their final sequence.
-
-    5. Batch size can decrease near the end of an epoch.
+    The trainer, not the sampler, decides whether a cached state may be carried into a window: a state is only used if
+    it ended exactly one time step before the window starts.
     """
 
-    def __init__(
-        self,
-        basin_to_sorted_indices: Dict[int, List[int]],
-        n_basins_per_batch: int,
-        drop_last: bool = False,
-        seed: int = 0,
-    ):
+    def __init__(self, basin_to_items: Dict[int, List[Tuple[int, Any, Any]]], n_basins_per_batch: int,
+                 step: np.timedelta64, fill_partial_batches: bool = False, seed: int = 0):
         """
-        Initialize the sampler.
-
         Parameters
         ----------
-        basin_to_sorted_indices
-            Dictionary mapping each basin ID to a chronologically sorted
-            list of dataset lookup-table indices.
-
+        basin_to_items
+            basin id -> list of (dataset index, first date, last date) of that basin's windows.
         n_basins_per_batch
-            Maximum number of basins included in one batch.
-
-        drop_last
-            If False, incomplete batches are retained. This should normally
-            be False for parallel persistent training so that sequences from
-            longer basins are not discarded after shorter basins finish.
-
-            If True, an incomplete active-basin batch is discarded.
-
+            Maximum number of basins (one window each) in a batch.
+        step
+            Length of one time step.
+        fill_partial_batches
+            Top up the last, partial batch of a level with next-level windows (see class docstring).
         seed
-            Base random seed used for deterministic basin-order shuffling.
+            Base seed; the shuffle of epoch e uses seed + e.
         """
-
-        if not basin_to_sorted_indices:
-            raise ValueError(
-                "basin_to_sorted_indices cannot be empty."
-            )
-
-        if n_basins_per_batch < 1:
-            raise ValueError(
-                "n_basins_per_batch must be greater than or equal to 1."
-            )
-
-        self.basin_to_sorted_indices = basin_to_sorted_indices
+        if int(n_basins_per_batch) < 1:
+            raise ValueError("n_basins_per_batch must be >= 1.")
         self.n_basins_per_batch = int(n_basins_per_batch)
-        self.drop_last = bool(drop_last)
+        self.fill_partial_batches = bool(fill_partial_batches)
         self.seed = int(seed)
-
         self._epoch = 0
+        self._batches: Optional[List[List[int]]] = None
+        self._batches_epoch: Optional[int] = None
 
-        self.basin_ids = list(
-            self.basin_to_sorted_indices.keys()
-        )
+        basin_to_items = {b: items for b, items in basin_to_items.items() if len(items) > 0}
+        if not basin_to_items:
+            raise ValueError("The parallel sampler needs at least one basin with at least one window.")
 
-        # ----------------------------------------------------------
-        # Count available sequences for every basin
-        # ----------------------------------------------------------
-        self.basin_lengths = {
-            basin: len(indices)
-            for basin, indices
-            in self.basin_to_sorted_indices.items()
-        }
+        step = np.timedelta64(step, "ns")
+        first_idx, first_start, first_end = next(iter(basin_to_items.values()))[0]
+        first_start, first_end = np.datetime64(first_start, "ns"), np.datetime64(first_end, "ns")
+        self.window_span = first_end - first_start + step  # = seq_length time steps
+        t0 = min(np.datetime64(start, "ns") for items in basin_to_items.values() for _, start, _ in items)
 
-        empty_basins = [
-            basin
-            for basin, length in self.basin_lengths.items()
-            if length < 1
-        ]
+        levels: Dict[int, List[_Window]] = {}
+        for basin, items in basin_to_items.items():
+            seen = set()
+            for idx, start, end in items:
+                start, end = np.datetime64(start, "ns"), np.datetime64(end, "ns")
+                if end - start + step != self.window_span:
+                    raise ValueError(f"Basin {basin}: window {idx} spans {end - start + step}, expected "
+                                     f"{self.window_span}. All windows must have the same length.")
+                level = int((start - t0) // self.window_span)
+                if level in seen:
+                    raise ValueError(f"Basin {basin} has two windows in time level {level}: windows overlap. Use "
+                                     f"'non_overlapping_sequences: true'.")
+                seen.add(level)
+                levels.setdefault(level, []).append((int(basin), int(idx)))
 
-        if empty_basins:
-            raise ValueError(
-                "Every basin must contain at least one sequence. "
-                f"Basins with no available sequences: {empty_basins}"
-            )
+        # chronological list of levels; within a level, a fixed (basin-sorted) order that is shuffled per epoch
+        self._levels: List[List[_Window]] = [sorted(levels[k]) for k in sorted(levels)]
+        self.n_basins = len(basin_to_items)
+        self.n_windows = sum(len(items) for items in basin_to_items.values())
 
-        # ----------------------------------------------------------
-        # Continue until the longest basin is exhausted
-        # ----------------------------------------------------------
-        self.max_sequence_length = max(
-            self.basin_lengths.values()
-        )
-
-        self.min_sequence_length = min(
-            self.basin_lengths.values()
-        )
-
-        # Cache the exact sampler length because computing it repeatedly
-        # can be unnecessary for a large number of basins.
-        self._number_of_batches = self._calculate_number_of_batches()
-
-        self._log_sequence_statistics()
-
-    def _calculate_number_of_batches(self) -> int:
-        """
-        Calculate the exact number of batches produced per epoch.
-
-        The number of active basins can decrease as temporal position
-        increases, so sampler length cannot be calculated simply as:
-
-            number_of_groups * maximum_sequence_length
-        """
-
-        number_of_batches = 0
-
-        for sequence_position in range(
-            self.max_sequence_length
-        ):
-            active_count = sum(
-                1
-                for basin in self.basin_ids
-                if sequence_position < self.basin_lengths[basin]
-            )
-
-            if active_count == 0:
-                continue
-
-            if self.drop_last:
-                number_of_batches += (
-                    active_count
-                    // self.n_basins_per_batch
-                )
-            else:
-                number_of_batches += (
-                    active_count
-                    + self.n_basins_per_batch
-                    - 1
-                ) // self.n_basins_per_batch
-
-        return number_of_batches
-
-    def _log_sequence_statistics(self) -> None:
-        """
-        Log sequence-count diagnostics for all basins.
-        """
-
-        sorted_lengths = sorted(
-            self.basin_lengths.items(),
-            key=lambda item: (item[1], str(item[0])),
-        )
-
-        sequence_counts = list(
-            self.basin_lengths.values()
-        )
-
-        minimum_count = min(sequence_counts)
-        maximum_count = max(sequence_counts)
-        mean_count = (
-            sum(sequence_counts)
-            / len(sequence_counts)
-        )
-
-        shortest_basins = [
-            basin
-            for basin, count in sorted_lengths
-            if count == minimum_count
-        ]
-
-        longest_basins = [
-            basin
-            for basin, count in sorted_lengths
-            if count == maximum_count
-        ]
-
-        basins_with_167 = [
-            basin
-            for basin, count in sorted_lengths
-            if count == 167
-        ]
-
-        basins_with_exactly_3000 = [
-            basin
-            for basin, count in sorted_lengths
-            if count == 3000
-        ]
-
-        basins_with_at_least_3000 = [
-            basin
-            for basin, count in sorted_lengths
-            if count >= 3000
-        ]
-
-        total_available_sequences = sum(
-            sequence_counts
-        )
-
-        LOGGER.info(
-            "### Dynamic Parallel Persistent Sampler activated"
-        )
-
-        LOGGER.info(
-            "### Total number of basins: %d",
-            len(self.basin_ids),
-        )
-
-        LOGGER.info(
-            "### Maximum basins per batch: %d",
-            self.n_basins_per_batch,
-        )
-
-        LOGGER.info(
-            "### drop_last: %s",
-            self.drop_last,
-        )
-
-        LOGGER.info(
-            "### Minimum sequences in one basin: %d",
-            minimum_count,
-        )
-
-        LOGGER.info(
-            "### Maximum sequences in one basin: %d",
-            maximum_count,
-        )
-
-        LOGGER.info(
-            "### Mean sequences per basin: %.2f",
-            mean_count,
-        )
-
-        LOGGER.info(
-            "### Total available basin-sequences: %d",
-            total_available_sequences,
-        )
-
-        LOGGER.info(
-            "### Dynamic temporal positions per epoch: %d",
-            self.max_sequence_length,
-        )
-
-        LOGGER.info(
-            "### Exact number of batches per epoch: %d",
-            self._number_of_batches,
-        )
-
-        LOGGER.info(
-            "### Basin(s) with the minimum sequence count: %s",
-            shortest_basins,
-        )
-
-        LOGGER.info(
-            "### Basin(s) with the maximum sequence count: %s",
-            longest_basins,
-        )
-
-        # ----------------------------------------------------------
-        # Basins with exactly 167 sequences
-        # ----------------------------------------------------------
-        LOGGER.info(
-            "### Number of basins with exactly 167 sequences: %d",
-            len(basins_with_167),
-        )
-
-        for basin in basins_with_167:
-            LOGGER.info(
-                "### 167-sequence basin: %s",
-                str(basin),
-            )
-
-        # ----------------------------------------------------------
-        # Basins with exactly 3000 sequences
-        # ----------------------------------------------------------
-        LOGGER.info(
-            "### Number of basins with exactly 3000 sequences: %d",
-            len(basins_with_exactly_3000),
-        )
-
-        for basin in basins_with_exactly_3000:
-            LOGGER.info(
-                "### 3000-sequence basin: %s",
-                str(basin),
-            )
-
-        # ----------------------------------------------------------
-        # Basins with at least 3000 sequences
-        # ----------------------------------------------------------
-        LOGGER.info(
-            "### Number of basins with at least 3000 sequences: %d",
-            len(basins_with_at_least_3000),
-        )
-
-        for basin in basins_with_at_least_3000:
-            LOGGER.info(
-                "### Basin with at least 3000 sequences: "
-                "basin=%s, sequences=%d",
-                str(basin),
-                self.basin_lengths[basin],
-            )
-
-        # ----------------------------------------------------------
-        # Twenty shortest basins
-        # ----------------------------------------------------------
-        LOGGER.info(
-            "### 20 basins with the fewest available sequences:"
-        )
-
-        for rank, (basin, count) in enumerate(
-            sorted_lengths[:20],
-            start=1,
-        ):
-            LOGGER.info(
-                "### Shortest basin rank %d: "
-                "basin=%s, sequences=%d",
-                rank,
-                str(basin),
-                count,
-            )
-
-        # ----------------------------------------------------------
-        # Twenty longest basins
-        # ----------------------------------------------------------
-        LOGGER.info(
-            "### 20 basins with the most available sequences:"
-        )
-
-        for rank, (basin, count) in enumerate(
-            reversed(sorted_lengths[-20:]),
-            start=1,
-        ):
-            LOGGER.info(
-                "### Longest basin rank %d: "
-                "basin=%s, sequences=%d",
-                rank,
-                str(basin),
-                count,
-            )
-
-        if minimum_count != maximum_count:
-            LOGGER.warning(
-                "### Basin sequence counts are unequal. "
-                "Dynamic active-basin sampling will be used. "
-                "Short basins will become inactive after their final "
-                "sequence, while longer basins will continue training."
-            )
-
-        if self.drop_last:
-            LOGGER.warning(
-                "### drop_last=True. Some remaining sequences may be "
-                "discarded when the number of active basins becomes "
-                "smaller than n_basins_per_batch. Use drop_last=False "
-                "to train every available basin sequence."
-            )
+        batches = self._get_batches()
+        sizes = np.array([len(b) for b in batches])
+        LOGGER.info(f"### Parallel persistent sampler: {self.n_windows} windows of {self.n_basins} basins in "
+                    f"{len(self._levels)} time levels -> {len(batches)} batches per epoch "
+                    f"(up to {self.n_basins_per_batch} basins per batch, "
+                    f"fill_partial_batches={self.fill_partial_batches}); "
+                    f"{int((sizes < self.n_basins_per_batch).sum())} batches hold fewer basins.")
 
     def set_epoch(self, epoch: int) -> None:
-        """
-        Set the current epoch number.
-
-        This creates deterministic but different basin shuffling for
-        each epoch.
-        """
-
+        """Call once per epoch so that the basin order within each level changes (reproducibly, given the seed)."""
         self._epoch = int(epoch)
 
-    def __len__(self) -> int:
-        """
-        Return the exact number of batches generated in one epoch.
-        """
+    def _get_batches(self) -> List[List[int]]:
+        if self._batches is None or self._batches_epoch != self._epoch:
+            self._batches = self._make_batches(random.Random(self.seed + self._epoch))
+            self._batches_epoch = self._epoch
+        return self._batches
 
-        return self._number_of_batches
+    def _make_batches(self, rng: random.Random) -> List[List[int]]:
+        n = self.n_basins_per_batch
+        batches: List[List[_Window]] = []
+        carry: List[_Window] = []  # last, partial batch of the previous level (only with fill_partial_batches)
+        for level in self._levels:
+            windows = list(level)
+            rng.shuffle(windows)
+            if carry:
+                carry_basins = {basin for basin, _ in carry}
+                fill, rest = [], []
+                for window in windows:
+                    if len(carry) + len(fill) < n and window[0] not in carry_basins:
+                        fill.append(window)
+                    else:
+                        rest.append(window)
+                # yielded before every other batch of this level, so carried basins keep their order
+                batches.append(carry + fill)
+                windows, carry = rest, []
+            for start in range(0, len(windows), n):
+                chunk = windows[start:start + n]
+                if len(chunk) < n and self.fill_partial_batches:
+                    carry = chunk
+                else:
+                    batches.append(chunk)
+        if carry:
+            batches.append(carry)
+        return [[idx for _, idx in batch] for batch in batches]
+
+    def __len__(self) -> int:
+        return len(self._get_batches())
 
     def __iter__(self) -> Iterator[List[int]]:
-        """
-        Yield all available basin sequences.
-
-        For each temporal sequence position:
-
-        1. Find basins that still have an available sequence.
-        2. Randomly shuffle the active basins.
-        3. Divide active basins into one or more batches.
-        4. Yield the corresponding dataset indices.
-
-        Temporal order within each basin remains unchanged.
-        """
-
-        rng = random.Random(
-            self.seed + self._epoch
-        )
-
-        # ----------------------------------------------------------
-        # Move chronologically from sequence 0 to the final sequence
-        # of the longest basin.
-        # ----------------------------------------------------------
-        for sequence_position in range(
-            self.max_sequence_length
-        ):
-            # ------------------------------------------------------
-            # Keep only basins that have data at this position.
-            # ------------------------------------------------------
-            active_basins = [
-                basin
-                for basin in self.basin_ids
-                if (
-                    sequence_position
-                    < self.basin_lengths[basin]
-                )
-            ]
-
-            if not active_basins:
-                continue
-
-            # ------------------------------------------------------
-            # Randomize basin order at this temporal position.
-            #
-            # This changes basin position inside batches but does not
-            # alter sequence chronology within any basin.
-            # ------------------------------------------------------
-            rng.shuffle(active_basins)
-
-            # ------------------------------------------------------
-            # Divide active basins into batches.
-            # ------------------------------------------------------
-            for start in range(
-                0,
-                len(active_basins),
-                self.n_basins_per_batch,
-            ):
-                batch_basins = active_basins[
-                    start:
-                    start + self.n_basins_per_batch
-                ]
-
-                if (
-                    len(batch_basins)
-                    < self.n_basins_per_batch
-                    and self.drop_last
-                ):
-                    continue
-
-                batch_indices: List[int] = []
-
-                for basin in batch_basins:
-                    basin_sequences = (
-                        self.basin_to_sorted_indices[
-                            basin
-                        ]
-                    )
-
-                    sequence_index = basin_sequences[
-                        sequence_position
-                    ]
-
-                    batch_indices.append(
-                        sequence_index
-                    )
-
-                if batch_indices:
-                    yield batch_indices
+        yield from self._get_batches()

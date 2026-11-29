@@ -22,7 +22,9 @@ class Config(object):
     # config keys since these keys are not properties of the Config class.
     _deprecated_keys = [
         'static_inputs', 'camels_attributes', 'target_variable', 'embedding_hiddens', 'embedding_activation',
-        'embedding_dropout'
+        'embedding_dropout',
+        # parallel persistent strategy, v1 keys that never had an effect (accepted so that old configs still load)
+        'parallel_sequence_sampling', 'basin_state_cache'
     ]
     _metadata_keys = ['package_version', 'commit_hash']
 
@@ -215,6 +217,16 @@ class Config(object):
     # ==========================================================
     # NEW: Allow 15-min discharge directory key in YAML
     # ==========================================================
+
+    @property
+    def qobs_15min_to_utc(self) -> bool:
+        """Convert USGS 15-min discharge time stamps from local clock time (RDB column 'tz_cd') to UTC.
+
+        USGS instantaneous-value RDB files report 'datetime' in the site's local time (e.g. PST/PDT) with the time
+        zone in 'tz_cd'. The hourly NLDAS forcings are in UTC, so without conversion the targets would be shifted by
+        the UTC offset (7-8 h for Pacific sites) relative to the forcings. Default: True.
+        """
+        return self._cfg.get("qobs_15min_to_utc", True)
 
     @property
     def qobs_15min_dir(self) -> Path:
@@ -760,121 +772,49 @@ class Config(object):
     def seq_length(self) -> Union[int, Dict[str, int]]:
         return self._get_value_verbose("seq_length")
     # ------------------------------------------------------------------
-    # Persistent LSTM training strategy selection
+    # Persistent-state training strategy: homogeneous (one basin per batch) or parallel (several basins per batch)
     # ------------------------------------------------------------------
-
     @property
     def training_strategy(self) -> str:
+        """Persistent-state training strategy (only used with 'persistent_state: true').
+
+        homogeneous (default)
+            Every batch holds 'batch_size' consecutive windows of ONE basin, flattened into one stream of
+            batch_size * seq_length steps (manuscript Algorithm 1). Gradient depth = batch_size * seq_length.
+        parallel
+            Every batch holds one window of up to 'parallel_persistent_n_basins' DIFFERENT basins at the same time
+            level, kept as [n_basins, seq_length] (no flattening). Every basin carries its own (h, c).
+            Gradient depth = seq_length.
         """
-        Training strategy for Persistent LSTM.
-
-        Options:
-            homogeneous:
-                Original Persistent LSTM implementation.
-
-            parallel:
-                Proposed Parallel Persistent LSTM implementation with
-                multi-basin batches and basin-indexed hidden states.
-        """
-
-        strategy = self._cfg.get(
-            "training_strategy",
-            "homogeneous"
-        )
-
-        valid = [
-            "homogeneous",
-            "parallel"
-        ]
-
+        strategy = str(self._cfg.get("training_strategy", "homogeneous")).lower()
+        valid = ["homogeneous", "parallel"]
         if strategy not in valid:
-            raise ValueError(
-                f"Unknown training_strategy '{strategy}'. "
-                f"Choose one of {valid}."
-            )
-
+            raise ValueError(f"Unknown training_strategy '{strategy}'. Choose one of {valid}.")
         return strategy
 
     @property
     def parallel_persistent(self) -> bool:
-        """ 
-        Backward compatible switch for Parallel Persistent LSTM.
-
-        True when training_strategy is set to parallel.
-        """
+        """True if 'training_strategy' is 'parallel'."""
         return self.training_strategy == "parallel"
+
     @property
     def parallel_persistent_n_basins(self) -> int:
-        """
-        Number of basins processed simultaneously in one
-        Parallel Persistent LSTM batch.
-        """
-
-        n_basins = self._cfg.get(
-            "parallel_persistent_n_basins",
-            self.batch_size
-        )
-
-        if n_basins < 1:
-            raise ValueError(
-                "parallel_persistent_n_basins must be >= 1."
-            )
-
-        return n_basins
-
+        """Maximum number of basins (one window each) in one batch of the parallel strategy. Defaults to batch_size."""
+        n_basins = self._cfg.get("parallel_persistent_n_basins", None)
+        if n_basins is None:
+            n_basins = self.batch_size
+        if isinstance(n_basins, bool) or int(n_basins) != n_basins or int(n_basins) < 1:
+            raise ValueError(f"'parallel_persistent_n_basins' must be a positive integer (got {n_basins}).")
+        return int(n_basins)
 
     @property
-    def parallel_sequence_sampling(self) -> bool:
-        """
-        Enable synchronized sequence-level sampling.
+    def parallel_fill_partial_batches(self) -> bool:
+        """Parallel strategy only. If False (default), every batch holds windows of ONE time level, so the last batch
+        of a level can hold fewer than 'parallel_persistent_n_basins' basins. If True, that last batch is topped up
+        with next-level windows of basins that are not yet in it, so (almost) every batch is full. Chronological order
+        within each basin and one window per basin per batch hold either way."""
+        return bool(self._cfg.get("parallel_fill_partial_batches", False))
 
-        Example:
-
-        Basin A sequence k
-        Basin B sequence k
-        Basin C sequence k
-
-        are processed together.
-        """
-
-        value = self._cfg.get(
-            "parallel_sequence_sampling",
-            self.training_strategy == "parallel"
-        )
-
-        if value and self.training_strategy != "parallel":
-            raise ValueError(
-                "parallel_sequence_sampling requires "
-                "training_strategy='parallel'."
-            )
-
-        return value
-
-
-    @property
-    def basin_state_cache(self) -> bool:
-        """
-        Enable basin-indexed hidden/cell state storage.
-
-        Stores:
-
-            basin_id -> (hidden_state, cell_state, sequence_id)
-
-        Required for Parallel Persistent LSTM.
-        """
-
-        value = self._cfg.get(
-            "basin_state_cache",
-            self.training_strategy == "parallel"
-        )
-
-        if value and self.training_strategy != "parallel":
-            raise ValueError(
-                "basin_state_cache requires "
-                "training_strategy='parallel'."
-            )
-
-        return value
     # ------------------------------------------------------------------
     # Persistent LSTM / sampling options
     # ------------------------------------------------------------------
@@ -886,17 +826,20 @@ class Config(object):
     # CHANGE (NEW): these properties fix your exact error.
     @property
     def persist_state_across_epochs(self) -> bool:
-        """If True, save per-basin (h,c) at end of an epoch and reload next epoch start."""
+        """Deprecated and ignored: states are never carried across epochs (manuscript Eq. 14).
+        Kept only so that older config files still load."""
         return self._cfg.get("persist_state_across_epochs", False)
 
     @property
     def shuffle_basins_each_epoch(self) -> bool:
-        """If True, shuffle basin order each epoch (trainer must implement)."""
+        """Deprecated and ignored: basin order is always re-randomized every epoch (manuscript Sec. 2.5).
+        Kept only so that older config files still load."""
         return self._cfg.get("shuffle_basins_each_epoch", False)
 
     @property
     def persistent_state_dir(self) -> Path:
-        """Directory where per-basin states are stored.
+        """Deprecated and unused (states are saved next to the evaluation results, see save_persistent_states).
+        Directory where per-basin states are stored.
 
         CHANGE (NEW):
         - If YAML path is relative, resolve it inside run_dir (if known) so it stays with the run outputs.
@@ -919,8 +862,45 @@ class Config(object):
 
     @property
     def use_persistent_state_files_in_eval(self) -> bool:
-        """If True, evaluation can warm-start from per-basin state files (tester must implement)."""
+        """Deprecated alias: evaluation warm-starts from saved states when 'persistent_state_init_file' is set."""
         return self._cfg.get("use_persistent_state_files_in_eval", False)
+
+    @property
+    def eval_warmup_from_preceding_period(self) -> bool:
+        """If True, the evaluation warm-up (eval_warmup_steps) is taken from the forcing BEFORE the period start.
+
+        The persistent model then spins up on the eval_warmup_steps time steps preceding e.g. test_start_date
+        (forcing only; targets before the period start are always NaN), and metrics cover the full evaluation period,
+        i.e. exactly the same dates on which non-persistent baselines are scored. If False, the warm-up consumes the
+        first eval_warmup_steps time steps of the period itself, which are then excluded from the metrics.
+        """
+        return self._cfg.get("eval_warmup_from_preceding_period", False)
+
+    @property
+    def ablate_state_carry(self) -> bool:
+        """Ablation switch: if True, no (h, c) is carried between batches (training and evaluation).
+
+        Homogeneous strategy: every flattened batch starts from a zero state. Parallel strategy: every window starts
+        from a zero state. Everything else (segments, batch composition, loss, gradient horizon) stays identical, so
+        comparing runs with this switch on and off isolates the effect of carrying (h, c) across batches.
+        """
+        return self._cfg.get("ablate_state_carry", False)
+
+    @property
+    def save_persistent_states(self) -> bool:
+        """If True, the tester writes each basin's final (h, c) and its time stamp to
+        '<run_dir>/<period>/<model_epochXXX>/<period>_persistent_states.p' whenever results are saved."""
+        return self._cfg.get("save_persistent_states", False)
+
+    @property
+    def persistent_state_init_file(self) -> Optional[Path]:
+        """Optional file written with 'save_persistent_states' (e.g. at the end of the validation period).
+
+        Evaluation then initializes each basin from its saved (h, c) instead of a zero state, provided the saved state
+        ends exactly one time step before the evaluation stream starts. Otherwise that basin starts from zero.
+        """
+        value = self._cfg.get("persistent_state_init_file", None)
+        return None if value is None else Path(value)
 
     @property
     def non_overlapping_sequences(self) -> bool:
@@ -1101,11 +1081,17 @@ class Config(object):
         if self.early_stopping:
             return self._get_value_verbose("minimum_epochs_before_early_stopping")
 
-    # CHANGE (BUGFIX): in your old version, this incorrectly returned early_stopping.
+    # Same as upstream NeuralHydrology after its fix #303 (commit 9528d1d); the base commit returned early_stopping.
     @property
     def dynamic_learning_rate(self) -> bool:
-        """Whether to use dynamic learning rate scheduler. Defaults to False if not set."""
-        return self._cfg.get("dynamic_learning_rate", False)
+        """Whether to use  dynamic learning rate. Defaults to False if not set."""
+        dynamic_lr = self._cfg.get("dynamic_learning_rate", False)
+        if dynamic_lr and self.validate_every != 1:
+            raise ValueError(
+                "Dynamic learning rate can only be used if validation is performed every epoch (validate_every=1). "
+                "Set validate_every=1 in the config to use dynamic learning rate."
+            )
+        return dynamic_lr
 
     @property
     def patience_dynamic_learning_rate(self) -> int:
