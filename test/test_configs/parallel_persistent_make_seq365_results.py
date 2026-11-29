@@ -21,6 +21,10 @@ Usage
   python parallel_persistent_make_seq365_results.py --out-dir ~/seq365_comparison             # same --out-dir as parallel_persistent_run_seq365_comparison.py
   python parallel_persistent_make_seq365_results.py --out-dir ~/seq365_comparison --all-hydrographs   # a hydrograph for every basin
   python parallel_persistent_make_seq365_results.py --out-dir ~/seq365_comparison --allow-missing-seeds   # e.g. after --seeds 555
+  python parallel_persistent_make_seq365_results.py --out-dir ~/seq365_comparison --groups all   # the all-basins runs
+
+Basins that NeuralHydrology's tester left out of a run (no usable data in the test period) are left out of every
+model's scores, so all three models are always compared on the same basins; RESULTS.md says how many.
 
 Writes to <out-dir>/results/: RESULTS.md (all tables), and one folder per basin group with the table, the head-to-head
 table, the metrics of every basin and of every seed, the seed spread, the hydrograph data and the figures.
@@ -131,6 +135,8 @@ def load_group(runs_dir: Path, group: str, seeds, allow_missing: bool):
             with (run_dir / "test" / f"model_epoch{epoch:03d}" / "test_results.p").open("rb") as fp:
                 results = pickle.load(fp)
             for basin in spec["basins"]:
+                if basin not in results:      # no usable data in the test period: left out by the tester
+                    continue
                 freq = list(results[basin].keys())[0]
                 s = model_series(results[basin][freq]["xr"], target)
                 series.setdefault(basin, {"obs": s["obs"], "sims": {}})["sims"][seed] = s["sim"]
@@ -180,7 +186,9 @@ def paper_metrics(obs: pd.Series, sim: pd.Series, ddof: int = 0) -> dict:
 def score_group(group: str, data: dict):
     """Ensemble metrics per basin, each seed's metrics per basin, and the plotted series per basin."""
     start, end = test_window()
-    basins = rsc.GROUPS[group]["basins"]
+    # basins that every model has results for, in every seed used (the tester leaves out basins without test data)
+    basins = [b for b in rsc.GROUPS[group]["basins"]
+              if all(b in d["series"] and d["series"][b]["sims"].shape[1] == len(d["runs"]) for d in data.values())]
     ref = data[next(m for m in rsc.MODEL_ORDER if m in data)]  # observations are the same in every run
     ens_rows, seed_rows, plotted = [], [], {}
     for basin in basins:
@@ -284,10 +292,15 @@ def plot_hydrograph(basin: str, df: pd.DataFrame, path: Path):
 
 
 def plot_cdf(group: str, per_basin: pd.DataFrame, path: Path):
-    """CDF of the per-basin NSE of the seed means (style of the manuscript's Figs. 9b-c)."""
+    """CDF of the per-basin NSE of the seed means (style of the manuscript's Figs. 9b-c). When basins have NSE below
+    -1, the x axis starts at -1 and the figure states how many basins of each model lie left of it (the CDF itself is
+    computed over all basins, so each curve starts at the share of basins below -1)."""
     plt = _pyplot()
     path.parent.mkdir(parents=True, exist_ok=True)
     s = STYLE_DAILY
+    finite = per_basin.pivot(index="basin", columns="model", values="NSE").notna().all(axis=1)
+    n_basins = int(finite.sum())              # basins with an NSE in every model (no observations: no NSE)
+    below = {m: int((per_basin.loc[per_basin["model"] == m, "NSE"] < -1).sum()) for m in rsc.MODEL_ORDER}
     with _paper_style(plt):
         fig, ax = plt.subplots(figsize=s["cdf_figsize"])
         ax.axhline(0.5, linestyle="--", linewidth=2.2, color="black", alpha=0.75, label="CDF = 0.5")
@@ -301,9 +314,16 @@ def plot_cdf(group: str, per_basin: pd.DataFrame, path: Path):
             ax.axvline(median, linestyle="--", linewidth=2.0, alpha=0.85, color=COLOURS[model])
         ax.axvline(0.0, linestyle=":", linewidth=2.2, color="black", alpha=0.85, label="NSE = 0")
         ax.axvline(0.5, linestyle=":", linewidth=2.2, color="black", alpha=0.85, label="NSE = 0.5")
+        if any(below.values()):
+            ax.set_xlim(-1.0, 1.02)
+            short = {"fssts_365": "FSSTS-365", "persistent_homogeneous": "homogeneous",
+                     "persistent_parallel": "parallel"}
+            ax.text(0.02, 0.40, "Basins with NSE < −1 (left of the axis):\n" + ", ".join(
+                f"{short[m]} {n}" for m, n in below.items() if m in set(per_basin["model"])),
+                transform=ax.transAxes, ha="left", va="top", fontsize=15, color="#444444", linespacing=1.3)
         ax.set_xlabel("NSE", fontweight="bold")
         ax.set_ylabel("CDF", fontweight="bold")
-        ax.set_title(f"NSE CDF — {len(rsc.GROUPS[group]['basins'])} Test Basins (Seq-365 d)", fontweight="bold")
+        ax.set_title(f"NSE CDF — {n_basins} Test Basins (Seq-365 d)", fontweight="bold")
         ax.grid(True, alpha=0.30)
         _bold(ax)
         _bold(ax, ax.legend(frameon=True, loc="upper left", fontsize=15, borderpad=0.8, labelspacing=0.5))
@@ -328,7 +348,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out-dir", type=Path, default=Path("seq365_comparison"),
                         help="the --out-dir of parallel_persistent_run_seq365_comparison.py (default ./seq365_comparison)")
-    parser.add_argument("--groups", nargs="+", choices=list(rsc.GROUPS), help="default: both basin groups")
+    parser.add_argument("--groups", nargs="+", choices=list(rsc.GROUPS),
+                        help="default: nonstationary, snow_pnw and, if it was run, all")
     parser.add_argument("--seeds", type=int, nargs="+", choices=rsc.SEEDS, help="default: all five")
     parser.add_argument("--all-hydrographs", action="store_true", help="also plot every basin's hydrograph")
     parser.add_argument("--allow-missing-seeds", action="store_true",
@@ -339,7 +360,10 @@ def main(argv=None):
     runs_dir = out_dir / "runs"
     res_dir = out_dir / "results"
     res_dir.mkdir(parents=True, exist_ok=True)
-    groups = args.groups or list(rsc.GROUPS)
+    has_all = rsc.load_all_group(out_dir)          # basin list written by --groups all, if that was run
+    if args.groups and "all" in args.groups and not has_all:
+        sys.exit(f"No all-basins runs in {out_dir}: {rsc.basin_list_path(out_dir, 'all')} is missing.")
+    groups = args.groups or list(rsc.PAPER_GROUPS) + (["all"] if has_all else [])
     seeds = args.seeds or rsc.SEEDS
     start, end = test_window()
 
@@ -382,13 +406,22 @@ def main(argv=None):
 
         basins = rsc.GROUPS[group]["basins"] if args.all_hydrographs else FIGURE_BASINS.get(group, [])
         for basin in basins:
-            plot_hydrograph(basin, plotted[basin], grp_dir / "figures" / f"hydrograph_{basin}.png")
+            if basin in plotted:              # a basin without results in every run has no hydrograph
+                plot_hydrograph(basin, plotted[basin], grp_dir / "figures" / f"hydrograph_{basin}.png")
         plot_cdf(group, per_basin, grp_dir / "figures" / "nse_cdf.png")
 
         n_seeds = per_basin.groupby("model")["n_seeds"].max()
         days = per_basin.groupby("model")["n_days"].median()
+        n_scored = per_basin["basin"].nunique()
+        n_group = len(rsc.GROUPS[group]["basins"])
+        no_nse = int((~per_basin.pivot(index="basin", columns="model", values="NSE").notna().all(axis=1)).sum())
         md += [f"## {rsc.GROUPS[group]['title']}", "",
-               f"{len(rsc.GROUPS[group]['basins'])} basins; seeds per model: "
+               f"{n_scored} basins scored"
+               + (f" ({n_group - n_scored} of the group's {n_group} left out: not tested in every run, no usable "
+                  f"test data)" if n_scored < n_group else "")
+               + (f"; {no_nse} of them without an NSE for every model (no observations or no predictions in the "
+                  f"test period), so the medians and the CDF use {n_scored - no_nse}" if no_nse else "")
+               + "; seeds per model: "
                + ", ".join(f"{label(m)} {int(n)}" for m, n in n_seeds.items())
                + "; days scored per basin (median): "
                + ", ".join(f"{label(m)} {int(n)}" for m, n in days.items()) + ".", "",
