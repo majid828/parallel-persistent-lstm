@@ -45,7 +45,8 @@ Usage
   python parallel_persistent_run_seq365_comparison.py ... --seeds 555           # a single seed (quick first look)
   python parallel_persistent_run_seq365_comparison.py ... --groups snow_pnw     # one basin group only
   python parallel_persistent_run_seq365_comparison.py ... --groups all --basin-file /mnt/disk1/CAMELS_US/basin_lists/<list>.txt
-                                                     # every basin of that list (basins without data files are left out)
+                                                     # every basin of that list (basins without data files or with a
+                                                     # missing static attribute are left out)
   python parallel_persistent_make_seq365_results.py --out-dir ~/seq365_comparison   # afterwards: tables and figures
 
 Running the same command again continues where it stopped: complete runs (trained to the last epoch, tested, same
@@ -104,7 +105,8 @@ GROUPS = {
     },
     # Every basin of a basin-list file given with --basin-file (only run with --groups all). The list is copied to
     # <out-dir>/basin_lists/seq365_all_basins.txt, which later runs and make_seq365_results.py read. Basins without
-    # the files or input columns they need are left out and listed in seq365_all_basins_left_out.txt.
+    # the files or input columns they need, or without a value of one of the static attributes (NeuralHydrology
+    # stops training if any basin has one missing), are left out and listed in seq365_all_basins_left_out.txt.
     "all": {
         "experiment": "seq365_all",
         "title": "All basins of the basin-list file",
@@ -454,13 +456,31 @@ def check_configs(paths: dict) -> list:
     return problems
 
 
+def static_attribute_table(data_dir: Path):
+    """The static attributes of the runs for every CAMELS basin (8-digit ids), read from the same files as
+    NeuralHydrology's camels_us dataset (every camels_*.txt in camels_attributes_v2.0)."""
+    import pandas as pd
+    frames = []
+    for path in sorted((data_dir / "camels_attributes_v2.0").glob("camels_*.txt")):
+        df = pd.read_csv(path, sep=";", header=0, dtype={"gauge_id": str})
+        frames.append(df.set_index(df.pop("gauge_id").str.zfill(8)))
+    table = pd.concat(frames, axis=1) if frames else pd.DataFrame()
+    wanted = COMMON_SETTINGS["static_attributes"]
+    missing = [a for a in wanted if a not in table.columns]
+    return table.reindex(columns=wanted), missing
+
+
 def basin_data_problems(data_dir: Path, group: str) -> dict:
-    """{basin: [problems]} for the basins of a group that lack a file or an input column their models read."""
+    """{basin: [problems]} for the basins of a group that lack a file, an input column or a static-attribute value
+    their models read (NeuralHydrology stops training when any basin has a static attribute missing)."""
     import pandas as pd
     topo = data_dir / "camels_attributes_v2.0" / "camels_topo.txt"
     if not topo.is_file():
         return {"*": [f"CAMELS attributes not found: {topo}"]}
     known = set(pd.read_csv(topo, sep=";", dtype={"gauge_id": str})["gauge_id"].str.zfill(8))
+    attributes, missing_columns = static_attribute_table(data_dir)
+    if missing_columns:
+        return {"*": [f"the CAMELS attribute files have no column {missing_columns}"]}
     forcings = COMMON_SETTINGS["forcings"]
     forcing_files, flow_files = {}, set()
     for f in (data_dir / "basin_mean_forcing" / forcings).glob("**/*_forcing_leap.txt"):
@@ -473,6 +493,10 @@ def basin_data_problems(data_dir: Path, group: str) -> dict:
         found = []
         if basin not in known:
             found.append(f"not in {topo.name}")
+        else:
+            empty = [a for a, v in attributes.loc[basin].items() if pd.isna(v)]
+            if empty:
+                found.append(f"no value for static attribute {', '.join(empty)}")
         if basin not in forcing_files:
             found.append(f"no daily {forcings} forcing file")
         else:
@@ -489,8 +513,8 @@ def basin_data_problems(data_dir: Path, group: str) -> dict:
 
 
 def check_data(data_dir: Path, groups) -> list:
-    """Every basin of every selected group must have the files and input columns its models read (the all group has
-    already left out its basins without them)."""
+    """Every basin of every selected group must have the files, input columns and static attributes its models read
+    (the all group has already left out its basins without them)."""
     problems = []
     for group in groups:
         for basin, found in basin_data_problems(data_dir, group).items():
@@ -500,7 +524,8 @@ def check_data(data_dir: Path, groups) -> list:
 
 def set_all_group(out_dir: Path, data_dir: Path, basin_file: Path):
     """The all group's basins: from --basin-file (copied to <out-dir>/basin_lists), else from the copy of an earlier
-    run. Basins without the files or input columns they need are left out and listed. Returns (basins, left out)."""
+    run. Basins without the files, input columns or static attributes they need are left out and listed. Returns
+    (basins, left out)."""
     if basin_file is not None:
         GROUPS["all"]["basins"] = read_basin_file(basin_file.expanduser())
         if not GROUPS["all"]["basins"]:
@@ -674,8 +699,8 @@ def main(argv=None):
     print("Configs: " + ("all load in NeuralHydrology and pass the persistent-state checks" if not problems
                          else "PROBLEMS\n  " + "\n  ".join(problems)))
     data_problems = check_data(data_dir, groups)
-    print(f"Data in {data_dir}: " + ("every basin has the files and input columns it needs" if not data_problems
-                                    else "PROBLEMS\n  " + "\n  ".join(data_problems)))
+    print(f"Data in {data_dir}: " + ("every basin has the files, input columns and static attributes it needs"
+                                    if not data_problems else "PROBLEMS\n  " + "\n  ".join(data_problems)))
     if problems or data_problems:
         sys.exit("\nFix the problems above first; nothing was trained.")
 

@@ -431,6 +431,11 @@ def main(argv=None):
               ["", "Head-to-head, KGE:", ""] + md_table(h2h["KGE"], "Model")
         commits = sorted({c for d in data.values() for c in d["commits"]})
         md += ["", f"Code commit recorded in these runs: {', '.join(commits)}.", ""]
+        left_out_file = rsc.basin_list_path(out_dir, group).with_name("seq365_all_basins_left_out.txt")
+        if group == "all" and left_out_file.is_file():
+            left_out_lines = [ln for ln in left_out_file.read_text().splitlines() if ln.strip()]
+            md += [f"Left out of the basin-list file before training ({len(left_out_lines)} basin(s), not in the "
+                   f"{n_group} above):", ""] + [f"- {ln}" for ln in left_out_lines] + [""]
         if missing:
             md += [f"Incomplete runs left out ({len(missing)}): " + "; ".join(missing), ""]
         print("  median over basins:\n  " + table.round(3).to_string().replace("\n", "\n  "))
