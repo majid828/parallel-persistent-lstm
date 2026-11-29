@@ -124,10 +124,10 @@ dynamic_inputs:
  #- wind_v
  - PRCP(mm/day)   #for daily data
  - SRAD(W/m2)   #for daily data
- #- Tmax(C)      #for daily data
- #- Tmin(C)       #for daily data
+ - Tmax(C)      #for daily data
+ - Tmin(C)       #for daily data
  - Vp(Pa)
- - Tmean(C)
+ # Tmean(C) is not a column of the CAMELS daily forcing files (only Tmax(C) and Tmin(C))
 
 
 target_variables:
