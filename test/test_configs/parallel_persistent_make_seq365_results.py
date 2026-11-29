@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 """
-Make the results of the daily seq_length = 365 comparison (run_seq365_comparison.py):
+Make the results of the daily seq_length = 365 comparison (parallel_persistent_run_seq365_comparison.py):
 
     FSSTS-LSTM-365  vs  Persistent LSTM (homogeneous)  vs  Persistent LSTM (parallel)
 
@@ -18,13 +18,13 @@ The figures are drawn in the style of the manuscript's daily figures (Figs. 5-7 
 mean and the NSE CDF over the basins.
 
 Usage
-  python make_seq365_results.py --out-dir ~/seq365_comparison             # same --out-dir as run_seq365_comparison.py
-  python make_seq365_results.py --out-dir ~/seq365_comparison --all-hydrographs   # a hydrograph for every basin
-  python make_seq365_results.py --out-dir ~/seq365_comparison --allow-missing-seeds   # e.g. after --seeds 555
+  python parallel_persistent_make_seq365_results.py --out-dir ~/seq365_comparison             # same --out-dir as parallel_persistent_run_seq365_comparison.py
+  python parallel_persistent_make_seq365_results.py --out-dir ~/seq365_comparison --all-hydrographs   # a hydrograph for every basin
+  python parallel_persistent_make_seq365_results.py --out-dir ~/seq365_comparison --allow-missing-seeds   # e.g. after --seeds 555
 
 Writes to <out-dir>/results/: RESULTS.md (all tables), and one folder per basin group with the table, the head-to-head
 table, the metrics of every basin and of every seed, the seed spread, the hydrograph data and the figures.
-run_seq365_comparison.py must be in the same folder as this file: the basins, seeds and models are read from it.
+parallel_persistent_run_seq365_comparison.py must be in the same folder as this file: the basins, seeds and models are read from it.
 """
 import argparse
 import json
@@ -37,7 +37,7 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import run_seq365_comparison as rsc  # noqa: E402  (basins, seeds, models and the check for complete runs)
+import parallel_persistent_run_seq365_comparison as rsc  # noqa: E402  (basins, seeds, models and the check for complete runs)
 
 METRICS = ["NSE", "KGE", "Pearson-r", "Alpha-NSE", "Beta-NSE", "Beta-KGE"]
 TABLE_ROWS = ["NSE", "KGE", "Pearson-r", "Alpha-NSE", "Beta-NSE", "KGE beta", "sec/epoch"]
@@ -327,7 +327,7 @@ def md_table(df: pd.DataFrame, first: str) -> list:
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out-dir", type=Path, default=Path("seq365_comparison"),
-                        help="the --out-dir of run_seq365_comparison.py (default ./seq365_comparison)")
+                        help="the --out-dir of parallel_persistent_run_seq365_comparison.py (default ./seq365_comparison)")
     parser.add_argument("--groups", nargs="+", choices=list(rsc.GROUPS), help="default: both basin groups")
     parser.add_argument("--seeds", type=int, nargs="+", choices=rsc.SEEDS, help="default: all five")
     parser.add_argument("--all-hydrographs", action="store_true", help="also plot every basin's hydrograph")
@@ -344,7 +344,7 @@ def main(argv=None):
     start, end = test_window()
 
     md = ["# Daily seq_length = 365 comparison: FSSTS-LSTM-365 vs persistent LSTM (homogeneous) vs (parallel)", "",
-          f"Made {datetime.now():%Y-%m-%d %H:%M} by make_seq365_results.py from the runs in `{runs_dir}`.", ""]
+          f"Made {datetime.now():%Y-%m-%d %H:%M} by parallel_persistent_make_seq365_results.py from the runs in `{runs_dir}`.", ""]
     env = out_dir / "environment.txt"
     if env.is_file():
         md += ["Environment of the runs (environment.txt):", "", "```", env.read_text().strip(), "```", ""]
