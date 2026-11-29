@@ -95,6 +95,8 @@ How the parallel strategy keeps the persistent state correct (`neuralhydrology/t
 
 `seq_length` is the gradient depth of the parallel strategy. To compare it with the homogeneous strategy at the same gradient depth, set the parallel `seq_length` to the homogeneous `batch_size * seq_length`.
 
+Comparison at `seq_length: 365` (daily, the manuscript's Section 3.2 and 3.3 basins, 5 seeds): FSSTS-LSTM-365 vs persistent LSTM (homogeneous) vs persistent LSTM (parallel). Train and test with `python test/test_configs/run_seq365_comparison.py --data-dir <CAMELS-US> --out-dir <out> --gpus 0`, then make the tables and figures with `python test/test_configs/make_seq365_results.py --out-dir <out>`.
+
 Tests: `pytest -q test/test_parallel_persistent.py` (needs PyTorch, no data): sampler rules (one window per basin per batch, chronological order, every window exactly once, levels by date), per-basin outputs equal to one continuous run, row independence, per-row gap resets, non-finite states, configuration guards. Example configuration: `test/test_configs/parallel_persistentlstm_test.yml`.
 
 ## Relationship to NeuralHydrology
