@@ -887,6 +887,27 @@ class Config(object):
         return self._cfg.get("ablate_state_carry", False)
 
     @property
+    def persistent_gap_handling(self) -> str:
+        """What a persistent-state run does where dynamic inputs (forcing) are missing ('carry' or 'reset').
+
+        carry (default)
+            A time step with a missing dynamic input is skipped: the basin's (h, c) is left unchanged, no prediction
+            is made for that step and its target is not scored. Processing resumes from the last valid state when
+            the inputs return, also across windows that were left out because all their inputs were missing. The
+            state still starts from zero at the start of every epoch, of every evaluation run and of every separate
+            training period of a basin, and a state is never carried backwards in time.
+        reset
+            The behaviour before this option existed (submitted manuscript, Eq. 11): a window with any missing input
+            is left out, and a basin's state restarts from zero whenever its next window does not start exactly one
+            time step after the cached state ends. Use it to reproduce earlier results.
+        """
+        mode = str(self._cfg.get("persistent_gap_handling", "carry")).lower()
+        valid = ["carry", "reset"]
+        if mode not in valid:
+            raise ValueError(f"Unknown persistent_gap_handling '{mode}'. Choose one of {valid}.")
+        return mode
+
+    @property
     def save_persistent_states(self) -> bool:
         """If True, the tester writes each basin's final (h, c) and its time stamp to
         '<run_dir>/<period>/<model_epochXXX>/<period>_persistent_states.p' whenever results are saved."""

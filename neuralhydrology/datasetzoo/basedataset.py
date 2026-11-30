@@ -21,7 +21,9 @@ from neuralhydrology.datautils import utils
 from neuralhydrology.utils.config import Config
 from neuralhydrology.utils.errors import NoTrainDataError, NoEvaluationDataError
 from neuralhydrology.utils import samplingutils
-from neuralhydrology.utils.persistentutils import select_window_ends, uses_persistent_state
+from neuralhydrology.utils.persistentutils import (frequency_time_step, merged_periods, period_index,
+                                                   select_window_ends, skips_missing_inputs, uses_persistent_state,
+                                                   window_flags_skipping_missing_inputs)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -126,6 +128,9 @@ class BaseDataset(Dataset):
         # the recurrent state is propagated through target gaps instead of jumping over them. The masked loss ignores
         # the missing targets (manuscript Sec. 2.6).
         self._persistent_training = self.is_train and uses_persistent_state(cfg)
+        # persistent_gap_handling 'carry': a training window with some missing dynamic inputs is kept (the model skips
+        # those steps); only windows without a single valid step, or spanning two separate periods, are left out.
+        self._persistent_skip_missing_inputs = self._persistent_training and skips_missing_inputs(cfg)
         # Persistent-state evaluation can take its warm-up from the forcing preceding the period start, so that the
         # whole evaluation period is scored (manuscript Sec. 2.7, 2.9).
         self._eval_warmup_steps_before_start = 0
@@ -653,13 +658,26 @@ class BaseDataset(Dataset):
                                     for freq in self.frequencies]
                 else:
                     x_d_validate = None
-                flag = _validate_samples(x_d=x_d_validate,
+                flag = _validate_samples(x_d=x_d_validate if not self._persistent_skip_missing_inputs else None,
                                         x_s=[x_s[freq] for freq in self.frequencies] if self.is_train and x_s else None,
                                         y=[y[freq] for freq in self.frequencies]
                                         if self.is_train and not self._persistent_training else None,
                                         frequency_maps=[frequency_maps[freq] for freq in self.frequencies],
                                         seq_length=self.seq_len,
                                         predict_last_n=self._predict_last_n)
+
+            if self._persistent_skip_missing_inputs:
+                # persistent_gap_handling 'carry' (single frequency): instead of leaving out every window with a
+                # missing input, keep windows with at least one valid step that lie within one training period
+                freq = self.frequencies[0]
+                step_valid = np.all(np.isfinite(x_d_validate[0]), axis=1)
+                step = frequency_time_step(freq)
+                if step is None:
+                    step = np.timedelta64(dates[freq][1] - dates[freq][0], "ns")
+                periods = merged_periods(self.start_and_end_dates[basin]["start_dates"],
+                                         self.start_and_end_dates[basin]["end_dates"], step)
+                flag = flag * window_flags_skipping_missing_inputs(step_valid, period_index(periods, dates[freq]),
+                                                                   int(self.seq_len[0]))
 
             # Concatenate autoregressive columns to dynamic inputs *after* validation, so as to not remove
             # samples with missing autoregressive inputs.

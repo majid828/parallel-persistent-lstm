@@ -5,9 +5,16 @@ The persistent-state method (manuscript Sec. 2) requires:
   * homogeneous strategy: B consecutive segments of one basin flattened into one continuous stream of length
     T = B*L (Eq. 7-8); parallel strategy: one segment of each of up to B different basins, kept as [B, L],
   * the loss computed over every valid time step of that stream (Eq. 17, 20),
-  * basin-specific (h, c) caches that are only carried between segments that are contiguous in time.
+  * basin-specific (h, c) caches carried from segment to segment (Eq. 10-11). How missing dynamic inputs (forcing)
+    are handled is set by 'persistent_gap_handling':
+      - 'carry' (default): a time step with a missing input is skipped, i.e. (h, c) is left unchanged and nothing is
+        predicted or scored there; a basin's cached state is carried across such gaps (also across segments left out
+        because all their inputs are missing) until the basin's next separate training period, the next epoch or the
+        next evaluation run;
+      - 'reset': segments with any missing input are left out and a cached state is only carried between segments
+        that are contiguous in time (the behaviour before 'persistent_gap_handling' existed).
 
-The functions below implement the parts of this logic that both the trainer and the tester need.
+The functions below implement the parts of this logic that the dataset, the model, the trainers and the tester need.
 """
 import logging
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -23,6 +30,131 @@ def uses_persistent_state(cfg) -> bool:
     """True if the run uses persistent-state training/evaluation."""
     return bool(getattr(cfg, "persistent_state", False)) and str(cfg.model).lower() == "persistentlstm"
 
+
+def gap_handling(cfg) -> str:
+    """'carry' or 'reset' (see Config.persistent_gap_handling); 'carry' if the config object has no such setting."""
+    return str(getattr(cfg, "persistent_gap_handling", "carry")).lower()
+
+
+def skips_missing_inputs(cfg) -> bool:
+    """True if a persistent-state run skips time steps with missing dynamic inputs (persistent_gap_handling: carry)."""
+    return uses_persistent_state(cfg) and gap_handling(cfg) == "carry"
+
+
+def merged_periods(start_dates: List[Any], end_dates: List[Any],
+                   step: np.timedelta64) -> List[Tuple[np.datetime64, np.datetime64]]:
+    """A basin's periods as sorted, disjoint [start, end] intervals (both ends included).
+
+    Periods that overlap or touch (a start at most one time step after the previous end) are merged, because the data
+    between them is continuous. Separate periods are independent processing sequences: no state is carried from one
+    to the next.
+    """
+    step = np.timedelta64(step, "ns")
+    spans = sorted((np.datetime64(s, "ns"), np.datetime64(e, "ns")) for s, e in zip(start_dates, end_dates))
+    merged: List[List[np.datetime64]] = []
+    for start, end in spans:
+        if merged and start <= merged[-1][1] + step:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return [(s, e) for s, e in merged]
+
+
+def period_index(periods: List[Tuple[np.datetime64, np.datetime64]], dates: np.ndarray) -> np.ndarray:
+    """Index of the merged period that contains each date (-1 for dates outside every period)."""
+    dates = np.asarray(dates, dtype="datetime64[ns]")
+    index = np.full(dates.shape, -1, dtype=np.int64)
+    for k, (start, end) in enumerate(periods):
+        index[(dates >= start) & (dates <= end)] = k
+    return index
+
+
+def window_flags_skipping_missing_inputs(step_valid: np.ndarray, period_idx: np.ndarray, seq_len: int) -> np.ndarray:
+    """Training windows usable with persistent_gap_handling 'carry', by window end index.
+
+    A window (the seq_len steps ending at index j) is usable if at least one of its steps has every dynamic input
+    (training then skips the missing steps; a window without a single valid step would leave the state unchanged and
+    is left out) and all its steps belong to one and the same period (so no window spans two separate periods).
+    """
+    step_valid = np.asarray(step_valid, dtype=bool)
+    period_idx = np.asarray(period_idx)
+    n = len(step_valid)
+    flags = np.zeros(n, dtype=bool)
+    if n < seq_len:
+        return flags
+    counts = np.concatenate([[0], np.cumsum(step_valid.astype(np.int64))])
+    ends = np.arange(seq_len - 1, n)
+    any_valid = counts[ends + 1] - counts[ends + 1 - seq_len] > 0
+    first, last = period_idx[ends + 1 - seq_len], period_idx[ends]
+    # periods are disjoint intervals, so equal period ids at both ends mean every step in between has that id
+    one_period = (first == last) & (first >= 0)
+    flags[ends] = any_valid & one_period
+    return flags
+
+
+def input_steps_valid(data: Dict[str, Any]) -> Optional[torch.Tensor]:
+    """[B, L] bool: True where every dynamic input of the step is finite (None if the batch has no 'x_d')."""
+    x_d = data.get("x_d") if isinstance(data, dict) else None
+    if not isinstance(x_d, dict) or len(x_d) == 0:
+        return None
+    valid = None
+    for value in x_d.values():
+        finite = torch.isfinite(value).reshape(value.shape[0], value.shape[1], -1).all(dim=-1)
+        valid = finite if valid is None else valid & finite
+    return valid
+
+
+def mask_targets_at_missing_inputs(data: Dict[str, Any], valid: Optional[torch.Tensor]) -> int:
+    """Set the targets of the [B, L] steps where valid is False to NaN (in place), so the masked loss skips them.
+
+    Returns the number of steps masked. Nothing is predicted for a step whose inputs are missing, so its observation
+    cannot be scored.
+    """
+    if valid is None or bool(valid.all()):
+        return 0
+    for key, value in list(data.items()):
+        if key.startswith("y") and torch.is_tensor(value) and tuple(value.shape[:2]) == tuple(valid.shape):
+            keep = valid.reshape(*valid.shape, *([1] * (value.dim() - 2)))
+            data[key] = torch.where(keep, value, torch.full_like(value, float("nan")))
+    return int((~valid).sum())
+
+
+def carry_decision(mode: str, has_state: np.ndarray, state_end: np.ndarray, state_period: np.ndarray,
+                   window_start: np.ndarray, window_period: np.ndarray,
+                   step: np.timedelta64) -> Tuple[np.ndarray, Dict[str, int]]:
+    """Which rows may start from their basin's cached state (Eq. 11), for rows of one batch.
+
+    mode 'reset' (Eq. 11 of the submitted manuscript): carry only if the cached state ended exactly one time step
+    before the window starts; any other row starts from zero.
+    mode 'carry': carry whenever the cached state comes from the same period of the same basin. A time gap between
+    the cached state and the window (left-out windows without valid inputs) does not reset the state. A cached state
+    that ends at or after the window start would come from the window's own time or its future: that never happens
+    with chronological sampling, so it raises instead of being used or silently dropped.
+
+    Returns (carry mask, counts) with counts 'gap_resets' (reset mode), 'gaps_bridged' and 'period_resets' (carry
+    mode).
+    """
+    has_state = np.asarray(has_state, dtype=bool)
+    state_end = np.asarray(state_end, dtype="datetime64[ns]")
+    window_start = np.asarray(window_start, dtype="datetime64[ns]")
+    step = np.timedelta64(step, "ns")
+    contiguous = np.zeros(has_state.shape, dtype=bool)
+    contiguous[has_state] = state_end[has_state] + step == window_start[has_state]
+    if mode == "reset":
+        carry = has_state & contiguous
+        return carry, {"gap_resets": int((has_state & ~contiguous).sum()), "gaps_bridged": 0, "period_resets": 0}
+    if mode != "carry":
+        raise ValueError(f"Unknown persistent_gap_handling '{mode}'.")
+    backward = np.zeros(has_state.shape, dtype=bool)
+    backward[has_state] = window_start[has_state] <= state_end[has_state]
+    if backward.any():
+        raise RuntimeError("Persistent state: a window starts at or before the end of its basin's cached state, so "
+                           "carrying the state would reuse information from the window's own time or its future. "
+                           "Windows of a basin must be processed in chronological order. Fix the sampler.")
+    same_period = np.asarray(state_period) == np.asarray(window_period)
+    carry = has_state & same_period
+    return carry, {"gap_resets": 0, "gaps_bridged": int((carry & ~contiguous).sum()),
+                   "period_resets": int((has_state & ~same_period).sum())}
 
 def _single_value(value: Union[int, Dict[str, int]], name: str) -> int:
     if isinstance(value, dict):
@@ -98,6 +230,10 @@ def validate_persistent_config(cfg) -> None:
             cfg.parallel_persistent_n_basins
         except (ValueError, TypeError) as err:
             errors.append(str(err))
+    try:
+        gap_handling(cfg)
+    except ValueError as err:
+        errors.append(str(err))
     if cfg.persistent_state_init_file is not None and cfg.eval_warmup_from_preceding_period:
         errors.append("'persistent_state_init_file' and 'eval_warmup_from_preceding_period' are mutually exclusive: "
                       "a loaded state already summarizes the history before the period start.")

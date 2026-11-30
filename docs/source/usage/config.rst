@@ -485,6 +485,16 @@ model is trained and evaluated exactly as in NeuralHydrology.
 -  ``ablate_state_carry``: True/False. Ablation: start every flattened batch (homogeneous strategy) or every window
    (parallel strategy) from a zero state.
 
+-  ``persistent_gap_handling``: ``carry`` (default) or ``reset``. What happens where a dynamic input (forcing) is
+   missing. ``carry``: the time step is skipped, i.e. the basin's hidden and cell state is left unchanged, nothing is
+   predicted for that step and its observation is not scored; processing resumes from the last valid state when the
+   inputs return, also across segments left out because all their inputs are missing. No input value is filled in.
+   The state still starts from zero at the start of every epoch, of every evaluation run and of every separate
+   training period of a basin, and is never carried backwards in time. ``reset``: the behaviour before this option
+   existed: a segment with any missing input is left out, and a basin's state restarts from zero whenever its next
+   segment does not start exactly one time step after the cached state ends. Use ``reset`` to reproduce earlier
+   results; on data without missing inputs both settings give identical results.
+
 -  ``training_strategy``: ``homogeneous`` (default) or ``parallel``. Homogeneous: every batch holds ``batch_size``
    consecutive windows of one basin, flattened into one stream (gradient depth ``batch_size * seq_length``).
    Parallel: every batch holds one window of each of up to ``parallel_persistent_n_basins`` different basins at the

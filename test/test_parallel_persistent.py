@@ -128,10 +128,11 @@ def test_sampler_rejects_overlapping_windows():
 # ----------------------------------------------------------------------------------------------------------------------
 # Trainer state handling (gather / scatter), without building a run folder
 # ----------------------------------------------------------------------------------------------------------------------
-def _state_trainer(n_basins: int) -> ParallelPersistentTrainer:
+def _state_trainer(n_basins: int, mode: str = "carry") -> ParallelPersistentTrainer:
     trainer = ParallelPersistentTrainer.__new__(ParallelPersistentTrainer)
     trainer._n_state_slots = n_basins
     trainer._persistent_time_step = np.timedelta64(DAY, "ns")
+    trainer._gap_mode = mode
     trainer._reset_state_cache()
     return trainer
 
@@ -169,8 +170,8 @@ def test_parallel_chunks_equal_continuous_runs():
                 sl = slice(level * L, (level + 1) * L)
                 batch = {"x_d": {f: v[ids, sl] for f, v in x_d.items()}, "x_s": x_s[ids]}
                 dates = np.stack([_window_dates(level)] * len(ids))
-                hidden, gap_resets = trainer._gather_states(ids, dates[:, 0], ablate=False)
-                assert gap_resets == 0
+                hidden, counts = trainer._gather_states(ids, dates[:, 0], ablate=False)
+                assert counts == {"gap_resets": 0, "gaps_bridged": 0, "period_resets": 0}
                 pred = model(batch, hidden_state=hidden)
                 trainer._store_states(ids, dates[:, -1], pred["hidden_state"])
                 out[ids, sl] = pred["y_hat"]
@@ -190,15 +191,16 @@ def test_rows_are_independent():
 
 
 def test_gap_resets_only_that_row():
-    """A row whose cached state does not end one step before its window starts from zero; the others carry."""
-    trainer = _state_trainer(3)
+    """persistent_gap_handling 'reset' (the original rule): a row whose cached state does not end one step before its
+    window starts from zero; the others carry."""
+    trainer = _state_trainer(3, mode="reset")
     ids = np.array([0, 1, 2])
     h = torch.arange(1.0, 4.0).view(1, 3, 1).repeat(1, 1, 4)
     trainer._store_states(ids, _window_dates(0)[-1].repeat(3), (h, h.clone()))
     # basin 1 continues one level later (gap of one window), basins 0 and 2 continue directly
     first = np.array([_window_dates(1)[0], _window_dates(2)[0], _window_dates(1)[0]])
-    (h0, c0), gap_resets = trainer._gather_states(ids, first, ablate=False)
-    assert gap_resets == 1
+    (h0, c0), counts = trainer._gather_states(ids, first, ablate=False)
+    assert counts["gap_resets"] == 1
     torch.testing.assert_close(h0[0, :, 0], torch.tensor([1.0, 0.0, 3.0]))
     torch.testing.assert_close(c0[0, :, 0], torch.tensor([1.0, 0.0, 3.0]))
     # row order of the batch is respected

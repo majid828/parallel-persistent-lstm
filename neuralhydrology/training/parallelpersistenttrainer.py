@@ -12,7 +12,7 @@ from neuralhydrology.datasetzoo.basedataset import BaseDataset
 from neuralhydrology.training.basetrainer import BaseTrainer
 from neuralhydrology.training.parallel_sampler import ParallelBasinBatchSampler
 from neuralhydrology.utils.config import Config
-from neuralhydrology.utils.persistentutils import has_finite_targets
+from neuralhydrology.utils.persistentutils import carry_decision, has_finite_targets, mask_targets_at_missing_inputs
 
 LOGGER = logging.getLogger(__name__)
 
@@ -28,12 +28,16 @@ class ParallelPersistentTrainer(BaseTrainer):
                   basin 9, window t
 
     Per epoch (the state cache is empty at the start of every epoch, manuscript Eq. 14):
-      1. Gather (h0, c0) row by row from the basin-indexed cache. A row carries its basin's cached state only if
-         that state ended exactly one time step before the row's window starts; otherwise (first window, data gap,
-         non-finite state, or ablate_state_carry) the row starts from zero.
-      2. Forward pass over [B, L]; the loss covers every valid step of every row.
+      1. Gather (h0, c0) row by row from the basin-indexed cache. With persistent_gap_handling 'carry' (default) a
+         row carries its basin's cached state whenever that state comes from the same training period of the basin,
+         also across windows left out because their forcing is missing; with 'reset' only if the state ended exactly
+         one time step before the row's window starts. A row without a usable state (first window of the epoch or of
+         a period, non-finite state, ablate_state_carry, or a gap in 'reset' mode) starts from zero.
+      2. Forward pass over [B, L]; the loss covers every valid step of every row. In 'carry' mode the model skips a
+         row's steps with missing forcing (state unchanged, no prediction) and their targets are not scored.
       3. Backpropagate through the current windows only (gradient depth = seq_length), update the parameters.
-      4. Scatter the detached final (h, c) of every row back to its basin's slot, with the window's last time stamp.
+      4. Scatter the detached final (h, c) of every row back to its basin's slot, with the window's last time stamp
+         and period.
     A batch without any observed target still propagates the states but makes no update (as in BaseTrainer).
     """
 
@@ -80,20 +84,26 @@ class ParallelPersistentTrainer(BaseTrainer):
         self._c_cache: Optional[torch.Tensor] = None
         self._has_state = np.zeros(self._n_state_slots, dtype=bool)
         self._state_end = np.full(self._n_state_slots, np.datetime64("NaT", "ns"), dtype="datetime64[ns]")
+        self._state_period = np.full(self._n_state_slots, -1, dtype=np.int64)
 
-    def _gather_states(self, basin_ids: np.ndarray, first_dates: np.ndarray,
-                       ablate: bool) -> Tuple[Optional[Tuple[torch.Tensor, torch.Tensor]], int]:
+    def _gather_states(self, basin_ids: np.ndarray, first_dates: np.ndarray, ablate: bool,
+                       periods: Optional[np.ndarray] = None
+                       ) -> Tuple[Optional[Tuple[torch.Tensor, torch.Tensor]], Dict[str, int]]:
         """(h0, c0) of shape [num_layers, B, hidden] in row order, or None if every row starts from zero.
 
-        Returns the initial state and the number of rows whose cached state was dropped because of a time gap.
+        `periods` holds the training period of each row's window (default: all 0, i.e. one period). Returns the
+        initial state and counts of the rows whose cached state was dropped at a time gap ('gap_resets', reset mode)
+        or a period boundary ('period_resets'), and of rows that carried their state across a gap ('gaps_bridged').
         """
-        has_state = self._has_state[basin_ids]
-        contiguous = self._state_end[basin_ids] + self._persistent_time_step == np.asarray(first_dates,
-                                                                                          dtype="datetime64[ns]")
-        carry = has_state & contiguous
-        n_gap_resets = int((has_state & ~contiguous).sum())
+        basin_ids = np.asarray(basin_ids)
+        if periods is None:
+            periods = np.zeros(len(basin_ids), dtype=np.int64)
+        carry, counts = carry_decision(getattr(self, "_gap_mode", "carry"), self._has_state[basin_ids],
+                                       self._state_end[basin_ids], self._state_period[basin_ids],
+                                       np.asarray(first_dates, dtype="datetime64[ns]"), np.asarray(periods),
+                                       self._persistent_time_step)
         if ablate or not carry.any():
-            return None, n_gap_resets
+            return None, counts
         index = torch.as_tensor(basin_ids, dtype=torch.long, device=self._h_cache.device)
         h0 = self._h_cache.index_select(1, index)
         c0 = self._c_cache.index_select(1, index)
@@ -102,11 +112,15 @@ class ParallelPersistentTrainer(BaseTrainer):
             keep = torch.as_tensor(carry, device=h0.device).view(1, -1, 1)
             h0 = torch.where(keep, h0, torch.zeros_like(h0))
             c0 = torch.where(keep, c0, torch.zeros_like(c0))
-        return (h0, c0), n_gap_resets
+        return (h0, c0), counts
 
     def _store_states(self, basin_ids: np.ndarray, last_dates: np.ndarray,
-                      new_hidden: Optional[Tuple[torch.Tensor, torch.Tensor]]) -> int:
-        """C[b] <- detach(h_T, c_T) for every row (manuscript Eq. 13). Returns the number of non-finite states dropped."""
+                      new_hidden: Optional[Tuple[torch.Tensor, torch.Tensor]],
+                      periods: Optional[np.ndarray] = None) -> int:
+        """C[b] <- detach(h_T, c_T) for every row (manuscript Eq. 13), with the time stamp of the row's last step and
+        the row's training period. Returns the number of non-finite states dropped."""
+        self._state_period[basin_ids] = (np.zeros(len(np.asarray(basin_ids)), dtype=np.int64) if periods is None
+                                         else np.asarray(periods))
         if new_hidden is None:
             self._has_state[basin_ids] = False
             return 0
@@ -138,6 +152,7 @@ class ParallelPersistentTrainer(BaseTrainer):
         self._reset_state_cache()
         ablate_state_carry = bool(getattr(self.cfg, "ablate_state_carry", False))
         n_updates, n_no_target, n_gap_resets, n_nonfinite_resets = 0, 0, 0, 0
+        n_gaps_bridged, n_period_resets, n_steps_skipped = 0, 0, 0
 
         n_iter = min(self._max_updates_per_epoch, len(self.loader)) if self._max_updates_per_epoch is not None else None
         pbar = tqdm(self.loader, file=sys.stdout, disable=self._disable_pbar, total=n_iter)
@@ -170,15 +185,20 @@ class ParallelPersistentTrainer(BaseTrainer):
                                    f"{tuple(any_xd.shape[:2])}.")
 
             # (1) initial state, row by row (zero for rows that cannot carry their basin's state)
-            hidden, gap_resets = self._gather_states(basin_ids, dates[:, 0], ablate=ablate_state_carry)
-            n_gap_resets += gap_resets
+            periods = self._window_periods(basin_ids, dates[:, 0])
+            hidden, counts = self._gather_states(basin_ids, dates[:, 0], ablate=ablate_state_carry, periods=periods)
+            n_gap_resets += counts["gap_resets"]
+            n_gaps_bridged += counts["gaps_bridged"]
+            n_period_resets += counts["period_resets"]
 
-            # (2) forward pass over [B, L] -- no flattening, rows are independent basins
+            # (2) forward pass over [B, L] -- no flattening, rows are independent basins. In 'carry' mode, steps with
+            # missing forcing are skipped by the model (row state unchanged, no prediction) and not scored.
             preds = self.model(data, hidden_state=hidden)
             new_hidden = preds.get("hidden_state", None)
+            n_steps_skipped += mask_targets_at_missing_inputs(data, preds.get("input_valid", None))
 
             if not has_finite_targets(data):
-                n_nonfinite_resets += self._store_states(basin_ids, dates[:, -1], new_hidden)
+                n_nonfinite_resets += self._store_states(basin_ids, dates[:, -1], new_hidden, periods)
                 n_no_target += 1
                 continue
 
@@ -192,7 +212,7 @@ class ParallelPersistentTrainer(BaseTrainer):
                 if nan_count > self._allow_subsequent_nan_losses:
                     raise RuntimeError(f"Loss was NaN for {nan_count} times in a row. Stopped training.")
                 LOGGER.warning(f"Loss is NaN; ignoring step. (#{nan_count}/{self._allow_subsequent_nan_losses})")
-                n_nonfinite_resets += self._store_states(basin_ids, dates[:, -1], new_hidden)
+                n_nonfinite_resets += self._store_states(basin_ids, dates[:, -1], new_hidden, periods)
                 continue
             nan_count = 0
 
@@ -205,11 +225,15 @@ class ParallelPersistentTrainer(BaseTrainer):
             n_updates += 1
 
             # (4) store the detached final state of every row in its basin's slot
-            n_nonfinite_resets += self._store_states(basin_ids, dates[:, -1], new_hidden)
+            n_nonfinite_resets += self._store_states(basin_ids, dates[:, -1], new_hidden, periods)
 
             pbar.set_postfix_str(f"Loss: {loss_val.item():.4f}")
             self.experiment_logger.log_step(**{k: v.item() for k, v in all_losses.items()})
 
+        if self._gap_mode == "reset":
+            gap_text = f"{n_gap_resets} state resets at data gaps"
+        else:
+            gap_text = (f"{n_gaps_bridged} states carried across data gaps, {n_steps_skipped} time steps with missing "
+                        f"forcing skipped, {n_period_resets} state resets at training-period boundaries")
         LOGGER.info(f"Epoch {epoch}: {n_updates} optimizer updates; {n_no_target} batches without observed targets "
-                    f"(states propagated, no update); {n_gap_resets} state resets at data gaps; "
-                    f"{n_nonfinite_resets} non-finite states dropped.")
+                    f"(states propagated, no update); {gap_text}; {n_nonfinite_resets} non-finite states dropped.")

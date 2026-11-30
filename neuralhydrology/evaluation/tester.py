@@ -31,7 +31,8 @@ from neuralhydrology.training import get_loss_obj, get_regularization_obj
 from neuralhydrology.training.logger import Logger
 from neuralhydrology.utils.config import Config
 from neuralhydrology.utils.errors import AllNaNError, NoEvaluationDataError
-from neuralhydrology.utils.persistentutils import (contiguous_batches, infer_time_step, state_is_finite,
+from neuralhydrology.utils.persistentutils import (contiguous_batches, infer_time_step,
+                                                   mask_targets_at_missing_inputs, state_is_finite,
                                                    uses_persistent_state, validate_persistent_config)
 
 LOGGER = logging.getLogger(__name__)
@@ -660,7 +661,11 @@ class BaseTester(object):
           1) Safety check: each batch holds ONE basin (no state leakage across basins).
           2) The stream starts from a zero state, or from a saved state (persistent_state_init_file) that ends exactly
              one time step before the stream starts. The state is reset (and the reset counted) if the stream has a
-             time gap or the state becomes non-finite (e.g. after a NaN forcing value).
+             time gap or the state becomes non-finite. Evaluation keeps every window of the period (also windows
+             with missing forcing), so a time gap here can only be a boundary between separate periods, never
+             missing data. Missing forcing is handled inside the windows: with persistent_gap_handling 'carry' the
+             model skips those steps (state unchanged, NaN prediction, not scored); with 'reset' the NaN input makes
+             the rest of the window NaN and the state is reset after it.
           3) Causal warm-up: the first eval_warmup_steps time steps update the state but are not scored. With
              eval_warmup_from_preceding_period these steps lie before the period start, so the whole period is scored.
              Saved outputs stay aligned to full windows: if the warm-up ends inside a window, the rest of that window
@@ -836,9 +841,14 @@ class BaseTester(object):
                 # Rebuild predictions to [Nseq, L, ...] (eval_T is aligned to L here)
                 eval_seqs = eval_T // L_inferred
 
+                # persistent_gap_handling 'carry': steps with missing forcing were skipped by the model (NaN output)
+                input_valid = pred.get("input_valid", None)
+                if input_valid is not None:
+                    input_valid = input_valid.reshape(eval_seqs, L_inferred)
+
                 full_predictions: Dict[str, torch.Tensor] = {}
                 for k, v in pred.items():
-                    if v is None or isinstance(v, dict) or k == "hidden_state":
+                    if v is None or isinstance(v, dict) or k in ("hidden_state", "input_valid"):
                         continue
                     if not torch.is_tensor(v):
                         continue
@@ -864,8 +874,12 @@ class BaseTester(object):
                 else:
                     data_kept = data
 
-                # evaluation loss over every scored time step (all L steps of each scored window)
-                _, all_losses = self.loss_obj(full_predictions, data_kept)
+                # evaluation loss over every scored time step (all L steps of each scored window). Steps without a
+                # prediction (missing forcing, 'carry' mode) are left out of the loss only; the saved observations
+                # keep their values, and the metrics skip those steps because the simulation is NaN there.
+                loss_data = dict(data_kept)
+                mask_targets_at_missing_inputs(loss_data, input_valid)
+                _, all_losses = self.loss_obj(full_predictions, loss_data)
                 losses.append({k: float(v.detach().cpu().item()) for k, v in all_losses.items()})
 
                 # Optional save_all_output (only eval part)
