@@ -22,7 +22,9 @@ from neuralhydrology.training.earlystopper import EarlyStopper
 from neuralhydrology.training.logger import Logger
 from neuralhydrology.utils.config import Config
 from neuralhydrology.utils.logging_utils import setup_logging
-from neuralhydrology.utils.persistentutils import (contiguous_batches, has_finite_targets, infer_time_step,
+from neuralhydrology.utils.persistentutils import (carry_decision, contiguous_batches, gap_handling,
+                                                   has_finite_targets, infer_time_step, mask_targets_at_missing_inputs,
+                                                   merged_periods, period_index, state_is_finite,
                                                    unflatten_predictions, validate_persistent_config)
 
 LOGGER = logging.getLogger(__name__)
@@ -99,6 +101,10 @@ class BaseTrainer(object):
         validate_persistent_config(self.cfg)
         self.persistent_state = getattr(self.cfg, "persistent_state", False)
         self._persistent_time_step: Optional[np.timedelta64] = None
+        # 'carry' or 'reset': whether a basin's state is carried across windows left out for missing inputs
+        self._gap_mode = gap_handling(self.cfg)
+        # basin id -> that basin's training periods (merged, disjoint); no state is carried from one to the next
+        self._basin_periods: Dict[int, List[Tuple[np.datetime64, np.datetime64]]] = {}
 
         # Basin list
         self.basins = load_basin_file(cfg.train_basin_file)
@@ -215,15 +221,36 @@ class BaseTrainer(object):
             basin_to_items.setdefault(basin_id, []).append((idx, dates[0], dates[-1]))
 
         self._persistent_time_step = step
+
+        # each basin's training periods, to tell a separate period (state starts from zero) from a gap within one
+        # period (state carried with persistent_gap_handling 'carry')
+        idx_to_basin = {i: b for b, i in getattr(ds, "_basin_to_idx", {}).items()}
+        self._basin_periods = {}
+        for basin_id in basin_to_items:
+            basin = idx_to_basin.get(basin_id)
+            dates_of = getattr(ds, "start_and_end_dates", {}).get(basin)
+            if dates_of is not None and step is not None:
+                self._basin_periods[basin_id] = merged_periods(dates_of["start_dates"], dates_of["end_dates"], step)
         return basin_to_items
+
+    def _window_periods(self, basin_ids: np.ndarray, dates: np.ndarray) -> np.ndarray:
+        """Index of the training period of each basin that contains the given date (0 if the periods are unknown)."""
+        basin_ids = np.asarray(basin_ids).reshape(-1)
+        dates = np.asarray(dates, dtype="datetime64[ns]").reshape(-1)
+        out = np.zeros(len(basin_ids), dtype=np.int64)
+        periods = getattr(self, "_basin_periods", {})
+        for i, (basin_id, date) in enumerate(zip(basin_ids, dates)):
+            if int(basin_id) in periods:
+                out[i] = int(period_index(periods[int(basin_id)], np.array([date]))[0])
+        return out
 
     def _build_basin_chrono_batches(self, ds: BaseDataset) -> Dict[int, List[List[int]]]:
         """Map basin_id -> list of batches (lists of dataset indices) in chronological order.
 
         Each batch holds up to batch_size consecutive segments of one basin that are contiguous in time, so the
-        flattened batch is one continuous stream. A data gap (segments removed because of missing forcing) ends a
-        batch; the trainer then starts the next batch of that basin from a fresh state instead of carrying the state
-        across the gap.
+        flattened batch is one continuous stream. A data gap (segments left out because of missing forcing) ends a
+        batch. With persistent_gap_handling 'carry' the next batch of that basin starts from the state the previous
+        batch left (the gap is skipped, not filled); with 'reset' it starts from a zero state.
         """
         LOGGER.info("### Building chronological, time-contiguous batches per basin ...")
         basin_to_items = self._collect_basin_windows(ds)
@@ -469,14 +496,26 @@ class BaseTrainer(object):
     @staticmethod
     def _cache_persistent_state(cache: Dict[int, Optional[Tuple[torch.Tensor, torch.Tensor]]],
                                 cache_end: Dict[int, Any], basin_id: int,
-                                new_hidden: Optional[Tuple[torch.Tensor, torch.Tensor]], dates: np.ndarray):
-        """C[b] <- detach(h_T, c_T) (manuscript Eq. 13), plus the time stamp of the last processed step."""
+                                new_hidden: Optional[Tuple[torch.Tensor, torch.Tensor]], dates: np.ndarray,
+                                cache_period: Optional[Dict[int, int]] = None, period: int = 0) -> int:
+        """C[b] <- detach(h_T, c_T) (manuscript Eq. 13), plus the time stamp of the last processed step and the period.
+
+        A state with a non-finite value is not kept (the basin starts its next batch from zero). Returns 1 in that
+        case, else 0.
+        """
+        dropped = 0
         if new_hidden is None:
             cache[basin_id] = None
         else:
             h, c = new_hidden
             cache[basin_id] = (h.detach(), c.detach())
+            if not state_is_finite(cache[basin_id]):
+                cache[basin_id] = None
+                dropped = 1
         cache_end[basin_id] = np.asarray(dates)[-1, -1]
+        if cache_period is not None:
+            cache_period[basin_id] = int(period)
+        return dropped
 
     def _add_target_noise(self, data: Dict[str, torch.Tensor]):
         if self.noise_sampler_y is not None:
@@ -496,9 +535,11 @@ class BaseTrainer(object):
             # Algorithm 1 step 2 / Eq. (14): empty state cache at the start of every epoch (no carry across epochs)
             epoch_state_cache: Dict[int, Optional[Tuple[torch.Tensor, torch.Tensor]]] = {}
             epoch_state_end: Dict[int, Any] = {}
+            epoch_state_period: Dict[int, int] = {}
             ablate_state_carry = bool(getattr(self.cfg, "ablate_state_carry", False))
             step = self._persistent_time_step
             n_updates, n_no_target, n_gap_resets = 0, 0, 0
+            n_gaps_bridged, n_period_resets, n_nonfinite, n_steps_skipped = 0, 0, 0, 0
 
             n_iter = min(self._max_updates_per_epoch, len(self.loader)) if self._max_updates_per_epoch is not None else None
             pbar = tqdm(self.loader, file=sys.stdout, disable=self._disable_pbar, total=n_iter)
@@ -550,13 +591,23 @@ class BaseTrainer(object):
                 if B_inferred > 1 and not np.all(dates[1:, 0] == dates[:-1, -1] + step):
                     raise RuntimeError("Persistent training: a batch holds segments that are not contiguous in time.")
 
-                # Eq. (11): cached state of this basin, or init() (= zero state) if there is none. The cached state is
-                # only used if it ended exactly one time step before this batch starts; after a data gap (segments
-                # removed because of missing forcing) the basin restarts from init() instead of jumping the gap.
+                # Eq. (11): cached state of this basin, or init() (= zero state) if there is none.
+                #  - persistent_gap_handling 'carry': the cached state is used whenever it comes from the same training
+                #    period of this basin, also across a gap of left-out segments (missing forcing); it is never used
+                #    for a batch that starts at or before the time the state ends (raises).
+                #  - 'reset': it is only used if it ended exactly one time step before this batch starts; after a gap
+                #    the basin restarts from init().
                 hidden = epoch_state_cache.get(basin_id, None)
-                if hidden is not None and dates[0, 0] != epoch_state_end[basin_id] + step:
+                period = int(self._window_periods(np.array([basin_id]), dates[:1, 0])[0])
+                carry, counts = carry_decision(
+                    self._gap_mode, np.array([hidden is not None]),
+                    np.array([epoch_state_end.get(basin_id, np.datetime64("NaT", "ns"))], dtype="datetime64[ns]"),
+                    np.array([epoch_state_period.get(basin_id, -1)]), dates[:1, 0], np.array([period]), step)
+                if not carry[0]:
                     hidden = None
-                    n_gap_resets += 1
+                n_gap_resets += counts["gap_resets"]
+                n_gaps_bridged += counts["gaps_bridged"]
+                n_period_resets += counts["period_resets"]
                 if ablate_state_carry:
                     hidden = None
 
@@ -592,14 +643,21 @@ class BaseTrainer(object):
                     else:
                         seg_data["x_s"] = data["x_s"][0:1, ...]
 
-                # Eq. (12): forward pass over the flattened stream, starting from (h0, c0)
+                # Eq. (12): forward pass over the flattened stream, starting from (h0, c0). With
+                # persistent_gap_handling 'carry' the model skips steps with missing forcing (state unchanged, no
+                # prediction); their targets cannot be scored and are masked for the loss.
                 preds = self.model(seg_data, hidden_state=hidden)
                 new_hidden = preds.get("hidden_state", None)
+                input_valid = preds.get("input_valid", None)
+                if input_valid is not None:
+                    n_steps_skipped += mask_targets_at_missing_inputs(
+                        data, input_valid.reshape(B_inferred, L_inferred))
 
                 # A batch without any observed target (e.g. a gap in the discharge record) carries no supervision:
                 # propagate the state through it, but do not update the parameters.
                 if not has_finite_targets(data):
-                    self._cache_persistent_state(epoch_state_cache, epoch_state_end, basin_id, new_hidden, dates)
+                    n_nonfinite += self._cache_persistent_state(epoch_state_cache, epoch_state_end, basin_id,
+                                                                new_hidden, dates, epoch_state_period, period)
                     n_no_target += 1
                     continue
 
@@ -617,7 +675,8 @@ class BaseTrainer(object):
                     if nan_count > self._allow_subsequent_nan_losses:
                         raise RuntimeError(f"Loss was NaN for {nan_count} times in a row. Stopped training.")
                     LOGGER.warning(f"Loss is NaN; ignoring step. (#{nan_count}/{self._allow_subsequent_nan_losses})")
-                    self._cache_persistent_state(epoch_state_cache, epoch_state_end, basin_id, new_hidden, dates)
+                    n_nonfinite += self._cache_persistent_state(epoch_state_cache, epoch_state_end, basin_id,
+                                                                new_hidden, dates, epoch_state_period, period)
                     continue
                 nan_count = 0
 
@@ -633,13 +692,19 @@ class BaseTrainer(object):
 
                 # Eq. (13), Algorithm 1 step 16: after the optimizer update, store the detached final state.
                 # Detaching stops gradients at the batch boundary (truncated BPTT); the values are carried forward.
-                self._cache_persistent_state(epoch_state_cache, epoch_state_end, basin_id, new_hidden, dates)
+                n_nonfinite += self._cache_persistent_state(epoch_state_cache, epoch_state_end, basin_id, new_hidden,
+                                                            dates, epoch_state_period, period)
 
                 pbar.set_postfix_str(f"Loss: {loss_val.item():.4f}")
                 self.experiment_logger.log_step(**{k: v.item() for k, v in all_losses.items()})
 
+            if self._gap_mode == "reset":
+                gap_text = f"{n_gap_resets} state resets at data gaps"
+            else:
+                gap_text = (f"{n_gaps_bridged} states carried across data gaps, {n_steps_skipped} time steps with "
+                            f"missing forcing skipped, {n_period_resets} state resets at training-period boundaries")
             LOGGER.info(f"Epoch {epoch}: {n_updates} optimizer updates; {n_no_target} batches without observed "
-                        f"targets (state propagated, no update); {n_gap_resets} state resets at data gaps.")
+                        f"targets (state propagated, no update); {gap_text}; {n_nonfinite} non-finite states dropped.")
             return
 
         # ============================================================

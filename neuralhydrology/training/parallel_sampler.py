@@ -32,8 +32,9 @@ class ParallelBasinBatchSampler(Sampler[List[int]]):
     fill_partial_batches=True: that last batch is topped up with level k+1 windows of basins that are not in it, and
     is yielded before any other level k+1 batch. Rules 1-2 still hold; batches are full except near the very end.
 
-    The trainer, not the sampler, decides whether a cached state may be carried into a window: a state is only used if
-    it ended exactly one time step before the window starts.
+    The trainer, not the sampler, decides whether a cached state may be carried into a window (persistent_gap_handling:
+    with 'carry' across left-out windows of the same training period, with 'reset' only into the next contiguous
+    window). Rule 2 guarantees that a state is never carried backwards in time.
     """
 
     def __init__(self, basin_to_items: Dict[int, List[Tuple[int, Any, Any]]], n_basins_per_batch: int,
