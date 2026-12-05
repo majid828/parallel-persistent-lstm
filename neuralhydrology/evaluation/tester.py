@@ -411,7 +411,17 @@ class BaseTester(object):
                 else:
                     raise RuntimeError(f"Simulations have {y_hat[freq].ndim} dimension. Only 3 and 4 are supported.")
 
-                if persistent_continuous:
+                # Single-frequency runs whose output windows tile the time axis (seq_stride == predict_last_n > 1, e.g.
+                # an hourly model that predicts the 24 h of each day from one window per day): every time step is
+                # predicted exactly once, so the results are stored and scored per time stamp, as for persistent-state
+                # runs. (The default path below would keep only the last step of each window for the metrics and
+                # reindex the windows to every time step.)
+                tiled_outputs = (not persistent_continuous and len(ds.frequencies) == 1
+                                 and predict_last_n[freq] > 1
+                                 and int(getattr(self.cfg, "seq_stride", 1)) == predict_last_n[freq]
+                                 and pd.Index(dates[freq].reshape(-1)).is_unique)
+
+                if persistent_continuous or tiled_outputs:
                     dt_1d = pd.to_datetime(dates[freq].reshape(-1))
                     y_obs_1d = y_freq.reshape(-1, y_freq.shape[-1])
 
