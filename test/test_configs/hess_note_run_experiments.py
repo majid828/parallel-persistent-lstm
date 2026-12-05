@@ -324,11 +324,19 @@ def basin_problems(data_dir: Path, basins: list) -> dict:
     return problems
 
 
-def set_basins(out_dir: Path, data_dir: Path, basin_file, n_basins: int = None, n_ungauged: int = None):
+def snow_fractions(data_dir: Path) -> dict:
+    """CAMELS frac_snow (fraction of precipitation falling as snow) of every basin."""
+    table, _ = static_attribute_table(data_dir)
+    return table["frac_snow"].dropna().to_dict()
+
+
+def set_basins(out_dir: Path, data_dir: Path, basin_file, n_basins: int = None, n_ungauged: int = None,
+               min_frac_snow: float = None):
     """Training and held-out (ungauged) basins: drawn on the first call for an --out-dir, stored in
     <out-dir>/basin_lists and reused afterwards. Only basins with complete data are drawn. With n_basins, the training
     basins are a random subset of that size (seed SUBSET_SEED) and the held-out basins a random draw of n_ungauged
     from the remaining ones (seed HOLDOUT_SEED); without it, n_ungauged basins are held out and all others train.
+    With min_frac_snow, only basins whose CAMELS frac_snow is at least that value are drawn.
     Returns (training basins, held-out basins, left out {basin: problems})."""
     d = basin_dir(out_dir)
     d.mkdir(parents=True, exist_ok=True)
@@ -344,6 +352,12 @@ def set_basins(out_dir: Path, data_dir: Path, basin_file, n_basins: int = None, 
         if n_ungauged is not None and n_ungauged != len(held_out):
             sys.exit(f"{ungauged_file} holds {len(held_out)} basins, not --n-ungauged-basins {n_ungauged}. Use a new "
                      f"--out-dir for another basin set.")
+        if min_frac_snow is not None:
+            snow = snow_fractions(data_dir)
+            low = [b for b in train + held_out if snow.get(b, -1.0) < min_frac_snow]
+            if low:
+                sys.exit(f"{d} holds basins with frac_snow below {min_frac_snow} (e.g. {low[0]}). Use a new --out-dir "
+                         f"for another basin set.")
         left_out = {}
     else:
         if (d / "all_basins.txt").is_file() or (d / "folds.csv").is_file():
@@ -359,24 +373,29 @@ def set_basins(out_dir: Path, data_dir: Path, basin_file, n_basins: int = None, 
             sys.exit(problems["*"][0])
         left_out = problems
         eligible = sorted(b for b in candidates if b not in left_out)
+        pool = "basins with complete data"
+        if min_frac_snow is not None:
+            snow = snow_fractions(data_dir)
+            eligible = [b for b in eligible if snow.get(b, -1.0) >= min_frac_snow]
+            pool = f"basins with complete data and frac_snow >= {min_frac_snow}"
         if n_ungauged is None or n_ungauged < 1:
             sys.exit("--n-ungauged-basins must be at least 1.")
         if n_basins is not None and n_basins < 1:
             sys.exit("--n-basins must be at least 1.")
         if (n_basins or 1) + n_ungauged > len(eligible):
-            sys.exit(f"Only {len(eligible)} basins have complete data: --n-basins and --n-ungauged-basins together "
-                     f"must not exceed that.")
+            sys.exit(f"There are only {len(eligible)} {pool}: --n-basins and --n-ungauged-basins together must not "
+                     f"exceed that.")
         if n_basins is not None:
             train = sorted(random.Random(SUBSET_SEED).sample(eligible, n_basins))
             rest = [b for b in eligible if b not in set(train)]
             held_out = sorted(random.Random(HOLDOUT_SEED).sample(rest, n_ungauged))
-            note = (f"training basins: random subset of {n_basins} of the {len(eligible)} basins with complete data "
+            note = (f"training basins: random subset of {n_basins} of the {len(eligible)} {pool} "
                     f"(seed {SUBSET_SEED}); held-out basins: random {n_ungauged} of the other {len(rest)} "
                     f"(seed {HOLDOUT_SEED})")
         else:
             held_out = sorted(random.Random(HOLDOUT_SEED).sample(eligible, n_ungauged))
             train = [b for b in eligible if b not in set(held_out)]
-            note = (f"held-out basins: random {n_ungauged} of the {len(eligible)} basins with complete data "
+            note = (f"held-out basins: random {n_ungauged} of the {len(eligible)} {pool} "
                     f"(seed {HOLDOUT_SEED}); training basins: the other {len(train)}")
         train_file.write_text("\n".join(train) + "\n")
         ungauged_file.write_text("\n".join(held_out) + "\n")
@@ -561,11 +580,12 @@ def check_run(run_dir: Path, experiment: str, model: str, seed: int, out_dir: Pa
 
 def find_complete_run(runs_dir: Path, experiment: str, model: str, seed: int, out_dir: Path, setup: dict = None):
     """(run folder, "") of the newest complete gauged run of a model and seed, or for ungauged the complete ungauged
-    test of exactly that training run, so that both tests always come from the same trained model; else (None,
-    reason)."""
+    test of the newest trained run (gauged test done or skipped), so that both tests always come from the same
+    trained model; else (None, reason)."""
     if experiment == "ungauged":
-        trained, reason = find_complete_run(runs_dir, "gauged", model, seed, out_dir, setup)
+        trained = find_training_run(runs_dir, model, seed, out_dir, setup)
         if trained is None:
+            _, reason = find_complete_run(runs_dir, "gauged", model, seed, out_dir, setup)
             return None, "never started" if reason == "never started" else f"training run not complete ({reason})"
         run_dir = ungauged_run_of(trained)
         if not run_dir.is_dir():
@@ -580,6 +600,14 @@ def find_complete_run(runs_dir: Path, experiment: str, model: str, seed: int, ou
         if reason == "never started":
             reason = f"{run_dir.name}: {why}"
     return None, reason
+
+
+def find_training_run(runs_dir: Path, model: str, seed: int, out_dir: Path, setup: dict = None):
+    """The newest training run of a model and seed that is trained to the last epoch (gauged test done or not)."""
+    for run_dir in run_dirs_of(runs_dir, run_name("gauged", model, seed)):
+        if check_run(run_dir, "gauged", model, seed, out_dir, setup)[0] in ("complete", "trained"):
+            return run_dir
+    return None
 
 
 def find_trained_run(runs_dir: Path, model: str, seed: int, out_dir: Path, setup: dict = None):
@@ -703,10 +731,11 @@ def _worker(config_path: Path, gpu: int, tasks: str, run_dir: Path = None):
     print(f"{stamp()} finished {run_dir}", flush=True)
 
 
-def run_jobs(jobs, gpus, runs_per_gpu, out_dir: Path, n_basins: int, setup: dict = None, smoke: bool = False):
+def run_jobs(jobs, gpus, runs_per_gpu, out_dir: Path, n_basins: int, setup: dict = None, smoke: bool = False,
+             experiments=EXPERIMENTS):
     """Run the jobs on the GPUs, runs_per_gpu at a time on each, most expensive first; return the failed ones. A job
-    is (model, seed, config path, tasks, trained run folder or None); it is complete when the gauged and the ungauged
-    test of its training run are complete."""
+    is (model, seed, config path, tasks, trained run folder or None); it is complete when the tests in experiments
+    (gauged and ungauged, or ungauged only) of its training run are complete."""
     logs_dir = out_dir / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
     runs_dir = out_dir / "runs"
@@ -742,14 +771,14 @@ def run_jobs(jobs, gpus, runs_per_gpu, out_dir: Path, n_basins: int, setup: dict
                 n_done += 1
                 name = run_name("gauged", model, seed)
                 reasons = []
-                for experiment in EXPERIMENTS:
+                for experiment in experiments:
                     run_dir, reason = find_complete_run(runs_dir, experiment, model, seed, out_dir, setup)
                     if run_dir is None:
                         reasons.append(f"{experiment}: {reason}")
                 minutes = (time.time() - t0) / 60
                 if not reasons:
-                    print(f"[{stamp()}] complete {model}__seed{seed}, gauged and ungauged test ({minutes:.0f} min) "
-                          f"[{n_done}/{n_total}]", flush=True)
+                    print(f"[{stamp()}] complete {model}__seed{seed}, {' and '.join(experiments)} test "
+                          f"({minutes:.0f} min) [{n_done}/{n_total}]", flush=True)
                 else:
                     failed.append((name, "; ".join(reasons)))
                     print(f"[{stamp()}] FAILED   {model}__seed{seed} ({minutes:.0f} min) [{n_done}/{n_total}]: "
@@ -783,6 +812,11 @@ def main(argv=None):
     parser.add_argument("--n-ungauged-basins", type=int, default=None,
                         help="number of held-out basins of the ungauged test, never used in training, drawn at random "
                              "with a fixed seed (first call only; default 20)")
+    parser.add_argument("--min-frac-snow", type=float, default=None,
+                        help="draw only basins whose CAMELS frac_snow is at least this value (first call only)")
+    parser.add_argument("--skip-gauged-test", action="store_true",
+                        help="score each trained model only on the held-out basins (ungauged test), not on its "
+                             "training basins")
     parser.add_argument("--check-only", action="store_true", help="write and check everything, train nothing")
     parser.add_argument("--smoke-test", action="store_true",
                         help="tiny settings for the repository's 4-basin test data, to check the scripts only")
@@ -809,12 +843,14 @@ def main(argv=None):
     stored = train_basin_file(out_dir).is_file() and ungauged_basin_file(out_dir).is_file()
     n_ungauged = args.n_ungauged_basins if stored or args.n_ungauged_basins is not None \
         else setup["n_ungauged_basins"]
-    basins, held_out, left_out = set_basins(out_dir, data_dir, args.basin_file, args.n_basins, n_ungauged)
+    basins, held_out, left_out = set_basins(out_dir, data_dir, args.basin_file, args.n_basins, n_ungauged,
+                                            args.min_frac_snow)
+    experiments = ["ungauged"] if args.skip_gauged_test else EXPERIMENTS
     n = len(basins)
     p = setup["periods"]
     print(f"\nPeriods: training {p['train_start_date']}-{p['train_end_date']}, validation "
           f"{p['validation_start_date']}-{p['validation_end_date']}, test {p['test_start_date']}-{p['test_end_date']}")
-    print(f"Training basins (gauged test): {n} ({train_basin_file(out_dir)})")
+    print(f"Training basins{'' if args.skip_gauged_test else ' (gauged test)'}: {n} ({train_basin_file(out_dir)})")
     print(f"Held-out basins (ungauged test, never used in training): {len(held_out)} ({ungauged_basin_file(out_dir)})")
     subset = basin_dir(out_dir) / "subset.txt"
     if subset.is_file():
@@ -848,29 +884,34 @@ def main(argv=None):
     runs_dir = out_dir / "runs"
     jobs, complete, test_only, status = [], 0, 0, []
     for model, seed in runs:
-        trained_dir, reason = find_complete_run(runs_dir, "gauged", model, seed, out_dir, setup)
+        trained_dir = find_training_run(runs_dir, model, seed, out_dir, setup)
         if trained_dir is not None:
-            if find_complete_run(runs_dir, "ungauged", model, seed, out_dir, setup)[0] is not None:
+            steps = []
+            if "gauged" in experiments and check_run(trained_dir, "gauged", model, seed, out_dir, setup)[0] != \
+                    "complete":
+                steps.append("test")
+            if find_complete_run(runs_dir, "ungauged", model, seed, out_dir, setup)[0] is None:
+                steps.append("ungauged")
+            if not steps:
                 complete += 1
                 continue
-            jobs.append((model, seed, paths[(model, seed)], "ungauged", trained_dir))
+            jobs.append((model, seed, paths[(model, seed)], ",".join(steps), trained_dir))
             test_only += 1
-            status.append(f"  {model}__seed{seed}: ungauged test only ({trained_dir.name} is trained and tested)")
+            what = {"test": "gauged test", "ungauged": "ungauged test"}
+            status.append(f"  {model}__seed{seed}: {' + '.join(what[x] for x in steps)} only ({trained_dir.name} is "
+                          f"trained)")
             continue
-        trained_dir = find_trained_run(runs_dir, model, seed, out_dir, setup)
-        if trained_dir is not None:
-            jobs.append((model, seed, paths[(model, seed)], "test,ungauged", trained_dir))
-            test_only += 1
-            status.append(f"  {model}__seed{seed}: tests only ({trained_dir.name} is trained)")
-            continue
-        jobs.append((model, seed, paths[(model, seed)], "train,test,ungauged", None))
+        _, reason = find_complete_run(runs_dir, "gauged", model, seed, out_dir, setup)
+        jobs.append((model, seed, paths[(model, seed)], ",".join(["train"] + (["test"] if "gauged" in experiments
+                                                                             else []) + ["ungauged"]), None))
         if reason != "never started":
             status.append(f"  {model}__seed{seed}: train again ({reason})")
-    print(f"\nTraining runs (model x seed): {len(runs)} selected, {complete} complete (both tests), {test_only} to "
-          f"test only, {len(jobs) - test_only} to train and test")
+    print(f"\nTraining runs (model x seed): {len(runs)} selected, {complete} complete ({' and '.join(experiments)} "
+          f"test), {test_only} to test only, {len(jobs) - test_only} to train and test")
     if status:
         print("\n".join(status))
     results_cmd = (f"python {Path(__file__).resolve().parent / 'hess_note_make_results.py'} --out-dir {out_dir}"
+                   + (" --experiments ungauged" if args.skip_gauged_test else "")
                    + (" --smoke-test" if args.smoke_test else ""))
     if args.check_only or not jobs:
         if not jobs:
@@ -879,13 +920,13 @@ def main(argv=None):
 
     print(f"Running on {'CPU' if args.gpus == [-1] else 'GPU ' + ', '.join(map(str, args.gpus))}, "
           f"{args.runs_per_gpu} at a time on each; logs in {out_dir / 'logs'}\n")
-    failed = run_jobs(jobs, args.gpus, args.runs_per_gpu, out_dir, n, setup, args.smoke_test)
+    failed = run_jobs(jobs, args.gpus, args.runs_per_gpu, out_dir, n, setup, args.smoke_test, experiments)
     if failed:
         print(f"\n{len(failed)} run(s) failed:")
         print("\n".join(f"  {name}: {reason}" for name, reason in failed))
         print("Fix the cause (see the logs), then run the same command again; complete runs are kept.")
         sys.exit(1)
-    print(f"\nAll {len(runs)} selected training runs and their gauged and ungauged tests are complete. "
+    print(f"\nAll {len(runs)} selected training runs and their {' and '.join(experiments)} tests are complete. "
           f"Next: {results_cmd}")
 
 
