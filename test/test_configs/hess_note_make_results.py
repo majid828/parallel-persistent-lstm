@@ -289,31 +289,57 @@ def _pyplot():
     return plt
 
 
-def plot_cdfs(per_basin: pd.DataFrame, path: Path):
-    """NSE CDFs over basins, one panel per test. The x axis starts at -1; basins below are in each curve's start."""
+def tests_present(per_basin: pd.DataFrame):
+    """(experiment, freq) of the tests with results, in the order of TESTS."""
+    return [t for t in TESTS if ((per_basin["experiment"] == t[0]) & (per_basin["resolution"] == t[1])).any()]
+
+
+def panel_grid(plt, n: int, width: float, height_per_row: float, **kwargs):
+    """n panels: one row of n (n <= 2) or two columns; returns (fig, flat list of the n axes)."""
+    cols = 1 if n == 1 else 2
+    rows = (n + cols - 1) // cols
+    fig, axes = plt.subplots(rows, cols, figsize=(width if cols == 2 else width / 1.6, height_per_row * rows),
+                             squeeze=False, **kwargs)
+    flat = list(axes.flat)
+    for ax in flat[n:]:
+        ax.set_visible(False)
+    return fig, flat[:n]
+
+
+def format_hours(hours: float) -> str:
+    if hours is None or not np.isfinite(hours):
+        return "time n/a"
+    if hours * 60 < 1:
+        return "<1 min"
+    return f"{hours * 60:.0f} min" if hours < 1 else f"{hours:.1f} h"
+
+
+def plot_cdfs(per_basin: pd.DataFrame, path: Path, hours: dict = None):
+    """NSE CDFs over basins, one panel per test that was run; the legend gives each model's median NSE and its
+    median training time per run (hours: {model: hours per run}). The x axis starts at -1; basins below are in each
+    curve's start."""
     plt = _pyplot()
-    fig, axes = plt.subplots(2, 2, figsize=(7.2, 5.6), sharex=True, sharey=True)
-    for ax, (experiment, freq), letter in zip(axes.flat, TESTS, "abcd"):
+    tests = tests_present(per_basin)
+    fig, axes = panel_grid(plt, len(tests), 7.2, 2.8, sharex=True, sharey=True)
+    for ax, (experiment, freq), letter in zip(axes, tests, "abcd"):
         sub = per_basin[(per_basin["experiment"] == experiment) & (per_basin["resolution"] == freq)]
-        ax.text(-0.02, 1.04, f"({letter})", transform=ax.transAxes, fontweight="bold", ha="right")
-        if sub.empty:
-            ax.text(0.5, 0.5, "no complete runs", transform=ax.transAxes, ha="center", color="0.4")
+        if len(tests) > 1:
+            ax.text(-0.02, 1.04, f"({letter})", transform=ax.transAxes, fontweight="bold", ha="right")
         for model in RESOLUTIONS[freq]["models"]:
             values = np.sort(sub.loc[sub["model"] == model, "NSE"].dropna().to_numpy())
             if len(values) == 0:
                 continue
             colour, ls = STYLE[family(model)]
+            time = f"; {format_hours((hours or {}).get(model))}" if hours is not None else ""
             ax.step(values, np.arange(1, len(values) + 1) / len(values), where="post", color=colour, linestyle=ls,
-                    linewidth=1.3, label=f"{label(model)} ({np.median(values):.3f})")
+                    linewidth=1.3, label=f"{label(model)} ({np.median(values):.3f}{time})")
         ax.set_title(f"{test_name(experiment, freq)} ({sub['basin'].nunique()} basins)", loc="left")
         ax.set_xlim(-1.0, 1.0)
         ax.set_ylim(0, 1)
         ax.grid(alpha=0.25, linewidth=0.5)
-        if not sub.empty:
-            ax.legend(loc="upper left", title="model (median NSE)", title_fontsize=7)
-    for ax in axes[1, :]:
+        ax.legend(loc="upper left", title="model (median NSE" + ("; training time per run)" if hours is not None
+                                                                 else ")"), title_fontsize=7)
         ax.set_xlabel("NSE (test period)")
-    for ax in axes[:, 0]:
         ax.set_ylabel("Cumulative share of basins")
     fig.tight_layout()
     fig.savefig(path, bbox_inches="tight")
@@ -323,13 +349,15 @@ def plot_cdfs(per_basin: pd.DataFrame, path: Path):
 def plot_differences(per_basin: pd.DataFrame, path: Path):
     """Per-basin NSE of the parallel model minus each other model (positive: parallel better), one panel per test."""
     plt = _pyplot()
-    fig, axes = plt.subplots(2, 2, figsize=(7.2, 5.4))
-    for ax, (experiment, freq), letter in zip(axes.flat, TESTS, "abcd"):
+    tests = tests_present(per_basin)
+    fig, axes = panel_grid(plt, len(tests), 7.2, 2.7)
+    for ax, (experiment, freq), letter in zip(axes, tests, "abcd"):
         sub = per_basin[(per_basin["experiment"] == experiment) & (per_basin["resolution"] == freq)]
         wide = sub.pivot(index="basin", columns="model", values="NSE")
         par = RESOLUTIONS[freq]["parallel"]
         others = [m for m in RESOLUTIONS[freq]["models"] if m != par and m in wide]
-        ax.text(-0.02, 1.04, f"({letter})", transform=ax.transAxes, fontweight="bold", ha="right")
+        if len(tests) > 1:
+            ax.text(-0.02, 1.04, f"({letter})", transform=ax.transAxes, fontweight="bold", ha="right")
         ax.set_title(f"{test_name(experiment, freq)} ({len(wide)} basins)", loc="left")
         ax.axhline(0, color="black", linewidth=0.8)
         if par in wide and others:
@@ -347,7 +375,6 @@ def plot_differences(per_basin: pd.DataFrame, path: Path):
             ax.set_xticks([])
             ax.text(0.5, 0.5, "no complete runs", transform=ax.transAxes, ha="center", color="0.4")
         ax.grid(axis="y", alpha=0.25, linewidth=0.5)
-    for ax in axes[:, 0]:
         ax.set_ylabel("NSE of parallel model minus\nNSE of other model (per basin)")
     fig.tight_layout()
     fig.savefig(path, bbox_inches="tight")
@@ -355,11 +382,12 @@ def plot_differences(per_basin: pd.DataFrame, path: Path):
 
 
 def plot_cost_accuracy(table: pd.DataFrame, path: Path):
-    """Median NSE of the gauged tests against median training hours per run, one panel per resolution."""
+    """Median NSE of each test against median training hours per run, one panel per test that was run."""
     plt = _pyplot()
-    fig, axes = plt.subplots(1, 2, figsize=(7.2, 2.8))
-    for ax, freq, letter in zip(axes, RESOLUTIONS, "ab"):
-        sub = table[(table["experiment"] == "gauged") & (table["resolution"] == freq)]
+    tests = tests_present(table)
+    fig, axes = panel_grid(plt, len(tests), 7.2, 2.8)
+    for ax, (experiment, freq), letter in zip(axes, tests, "abcd"):
+        sub = table[(table["experiment"] == experiment) & (table["resolution"] == freq)]
         for _, row in sub.iterrows():
             colour, _ = STYLE[family(row["model"])]
             ax.scatter(row["hours_per_run"], row["NSE"], color=colour, s=28, zorder=3)
@@ -367,9 +395,10 @@ def plot_cost_accuracy(table: pd.DataFrame, path: Path):
                         xytext=(4, 3), fontsize=7)
         ax.set_xscale("log")
         ax.set_xlabel("Training time per run (h, log scale)")
-        ax.set_ylabel("Median NSE (gauged test)")
-        ax.text(-0.02, 1.04, f"({letter})", transform=ax.transAxes, fontweight="bold", ha="right")
-        ax.set_title(f"Gauged {RESOLUTIONS[freq]['name']}", loc="left")
+        ax.set_ylabel("Median NSE")
+        if len(tests) > 1:
+            ax.text(-0.02, 1.04, f"({letter})", transform=ax.transAxes, fontweight="bold", ha="right")
+        ax.set_title(test_name(experiment, freq), loc="left")
         ax.grid(alpha=0.25, linewidth=0.5)
     fig.tight_layout()
     fig.savefig(path, bbox_inches="tight")
@@ -461,8 +490,8 @@ def main(argv=None):
     if env.is_file():
         md += ["Environment of the runs:", "", "```", env.read_text().strip(), "```", ""]
     subset = rx.basin_dir(out_dir) / "subset.txt"
-    md += [f"Basins: {n_basins} training basins (gauged tests) and {n_held_out} held-out basins, never used in "
-           f"training (ungauged tests)" + (f"; {subset.read_text().strip()}" if subset.is_file() else "") + ".", ""]
+    md += [f"Basins: {n_basins} training basins and {n_held_out} held-out basins, never used in training (ungauged "
+           f"tests)" + (f"; {subset.read_text().strip()}" if subset.is_file() else "") + ".", ""]
     md += ["Values: metrics of the ensemble mean (the 3 seeds averaged time step by time step) per basin on the test "
            "period, median over the basins that every model of the test has. FHV and FLV in %, Peak-Timing in time "
            "steps (days or hours). Wilcoxon: parallel persistent-state LSTM against each other model, paired, "
@@ -479,10 +508,12 @@ def main(argv=None):
                 found = {}
             if found:
                 runs[model] = found
-            if found and experiment == "gauged":   # the training runs; the ungauged test trains nothing
-                timing = [seconds_per_epoch_and_hours(r) for r in found.values()]
+            if found and model not in {row["model"] for row in cost_rows}:
+                # training time of the training runs (the ungauged test trains nothing)
+                trained = [rx.find_training_run(out_dir / "runs", model, seed, out_dir, setup) for seed in found]
+                timing = [seconds_per_epoch_and_hours(r) for r in trained if r is not None]
                 updates, steps = rx.cost(model, n_basins, setup)
-                cost_rows.append({"experiment": experiment, "model": model, "runs": len(found),
+                cost_rows.append({"model": model, "runs": len(timing),
                                   "updates_per_epoch": updates, "steps_per_update": steps,
                                   "sec_per_epoch": float(np.nanmedian([t[0] for t in timing])),
                                   "hours_per_run": float(np.nanmedian([t[1] for t in timing])),
@@ -493,6 +524,8 @@ def main(argv=None):
                        + f", e.g. {missing[0]}"]
         md += [""]
         for freq, spec in RESOLUTIONS.items():
+            if spec["parallel"] not in args.models:   # e.g. MTS-LSTM's daily output in an hourly-only experiment
+                continue
             name = test_name(experiment, freq)
             models = [m for m in spec["models"] if m in runs]
             if not models:
@@ -542,9 +575,12 @@ def main(argv=None):
     if all_basin:
         per_basin = pd.concat(all_basin, ignore_index=True)
         per_basin.to_csv(res_dir / "metrics_per_basin_all.csv", index=False, float_format="%.6g")
-        plot_cdfs(per_basin, res_dir / "fig_nse_cdf.png")
+        hours = {row["model"]: row["hours_per_run"] for row in cost_rows}
+        plot_cdfs(per_basin, res_dir / "fig_nse_cdf.png", hours)
         plot_differences(per_basin, res_dir / "fig_nse_differences.png")
-        md += ["## Figures", "", "- `fig_nse_cdf.png`: NSE CDFs, one panel per test.",
+        md += ["## Figures", "", "- `fig_nse_cdf.png`: NSE CDFs, one panel per test; the legend gives each model's "
+               "median NSE and its median training time per run (over the seeds, from output.log; MTS-LSTM: one run "
+               "for both resolutions).",
                "- `fig_nse_differences.png`: per-basin NSE of the parallel model minus each other model."]
         for freq, store in series_store.items():
             basin = args.hydrograph_basin or representative_basin(per_basin, freq)
@@ -561,14 +597,16 @@ def main(argv=None):
         cost.to_csv(res_dir / "training_cost.csv", index=False, float_format="%.6g")
         show = cost.copy()
         show["model"] = [f"{m} ({label(m)})" for m in show["model"]]
-        md += ["## Training cost", "", "updates_per_epoch and steps_per_update: estimates of the run script (all "
-               "basins). sec_per_epoch (validation epochs included) and hours_per_run: medians over the runs, from "
-               "output.log; train_hours_total: sum over the runs.", ""] + md_table(show)
+        md += ["## Training cost", "", "Training runs (one per model and seed; both tests use the same trained "
+               "model). updates_per_epoch and steps_per_update: estimates of the run script (training basins). "
+               "sec_per_epoch (validation epochs included) and hours_per_run: medians over the runs, from output.log "
+               "(training only, no testing); train_hours_total: sum over the runs. Runs that shared a GPU with other "
+               "runs took longer than alone.", ""] + md_table(show)
         if all_basin:
             med = per_basin.groupby(["experiment", "resolution", "model"])["NSE"].median().reset_index()
-            joined = med.merge(cost[["experiment", "model", "hours_per_run"]], on=["experiment", "model"])
+            joined = med.merge(cost[["model", "hours_per_run"]], on="model")
             plot_cost_accuracy(joined, res_dir / "fig_cost_accuracy.png")
-            md += ["- `fig_cost_accuracy.png`: median NSE of the gauged tests against training hours per run.", ""]
+            md += ["- `fig_cost_accuracy.png`: median NSE of each test against training hours per run.", ""]
     (res_dir / "RESULTS.md").write_text("\n".join(md) + "\n")
     print(f"Written: {res_dir / 'RESULTS.md'}")
 

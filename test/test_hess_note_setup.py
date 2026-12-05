@@ -157,7 +157,7 @@ def test_results_script_runs_on_the_smoke_runs(smoke_runs):
     text = (smoke_runs / "results" / "RESULTS.md").read_text()
     for name in ["Gauged hourly", "Gauged daily", "Ungauged hourly", "Ungauged daily"]:
         assert f"## {name} (2 basins)" in text, name
-    assert "2 training basins (gauged tests) and 2 held-out basins" in text
+    assert "2 training basins and 2 held-out basins" in text
     assert "not complete" not in text and "homogeneous" not in text.lower()
     train = set(rx.read_basin_file(rx.train_basin_file(smoke_runs)))
     held_out = set(rx.read_basin_file(rx.ungauged_basin_file(smoke_runs)))
@@ -276,7 +276,7 @@ def test_a_missing_ungauged_test_is_redone_without_training(smoke_runs):
     shutil.rmtree(rx.ungauged_run_of(trained))
     done = _run_script(["--out-dir", str(smoke_runs), "--gpus", "-1", "--check-only"])
     assert done.returncode == 0
-    assert "14 complete (both tests), 1 to test only, 0 to train and test" in done.stdout
+    assert "14 complete (gauged and ungauged test), 1 to test only, 0 to train and test" in done.stdout
     assert "parallel_daily__seed222: ungauged test only" in done.stdout
     done = _run_script(["--out-dir", str(smoke_runs), "--gpus", "-1"])
     assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
@@ -285,3 +285,70 @@ def test_a_missing_ungauged_test_is_redone_without_training(smoke_runs):
                                 rx.SMOKE)[0] == trained   # not trained again
     assert rx.find_complete_run(smoke_runs / "runs", "ungauged", "parallel_daily", 222, smoke_runs,
                                 rx.SMOKE)[0] is not None
+
+
+def test_snow_filter_draws_only_snow_influenced_basins(tmp_path):
+    # frac_snow of the 4 test basins: 01022500 0.245, 01547700 0.156, 02064000 0.061, 03015500 0.192
+    out = tmp_path / "snow"
+    done = _run_script(["--out-dir", str(out), "--min-frac-snow", "0.15", "--n-basins", "2", "--n-ungauged-basins",
+                        "1", "--gpus", "-1", "--check-only"])
+    assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
+    drawn = rx.read_basin_file(rx.train_basin_file(out)) + rx.read_basin_file(rx.ungauged_basin_file(out))
+    assert sorted(drawn) == ["01022500", "01547700", "03015500"]
+    assert "frac_snow >= 0.15" in (rx.basin_dir(out) / "subset.txt").read_text()
+    # the stored lists are checked against a later threshold; too few basins stop with a message
+    done = _run_script(["--out-dir", str(out), "--min-frac-snow", "0.2", "--gpus", "-1", "--check-only"])
+    assert done.returncode != 0 and "frac_snow below 0.2" in done.stderr
+    done = _run_script(["--out-dir", str(tmp_path / "few"), "--min-frac-snow", "0.3", "--n-basins", "2",
+                        "--n-ungauged-basins", "1", "--gpus", "-1", "--check-only"])
+    assert done.returncode != 0 and "only 0 basins with complete data and frac_snow >= 0.3" in done.stderr
+
+
+def test_ungauged_only_hourly_experiment_with_training_time(tmp_path):
+    """The hourly set-up of the note: snow basins, three hourly models, scored only on the held-out basins."""
+    out = tmp_path / "hourly"
+    models = ["fssts_hourly", "parallel_hourly", "mts"]
+    done = _run_script(["--out-dir", str(out), "--min-frac-snow", "0.15", "--n-basins", "2", "--n-ungauged-basins",
+                        "1", "--skip-gauged-test", "--gpus", "-1", "-1", "--models"] + models)
+    assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
+    assert "9 selected" in done.stdout and "complete fssts_hourly__seed111, ungauged test" in done.stdout
+    for model in models:
+        for seed in rx.SEEDS:
+            trained = rx.find_training_run(out / "runs", model, seed, out, rx.SMOKE)
+            assert trained is not None and not (trained / "test").exists()      # no gauged test
+            assert rx.find_complete_run(out / "runs", "ungauged", model, seed, out, rx.SMOKE)[0] is not None
+    # running again finds everything complete
+    done = _run_script(["--out-dir", str(out), "--skip-gauged-test", "--gpus", "-1", "--models"] + models +
+                       ["--check-only"])
+    assert "9 complete (ungauged test)" in done.stdout
+    cmd = [sys.executable, str(REPO / "test" / "test_configs" / "hess_note_make_results.py"), "--smoke-test",
+           "--out-dir", str(out), "--experiments", "ungauged", "--models"] + models
+    env = {"PYTHONPATH": str(REPO), "PATH": "/usr/bin:/bin"}
+    done = subprocess.run(cmd, cwd=REPO, env=env, capture_output=True, text=True, timeout=1800)
+    assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
+    text = (out / "results" / "RESULTS.md").read_text()
+    assert "## Ungauged hourly (1 basins)" in text
+    assert "Ungauged daily" not in text and "Gauged" not in text      # MTS-LSTM's daily output is not reported
+    held_out = set(rx.read_basin_file(rx.ungauged_basin_file(out)))
+    per_basin = pd.read_csv(out / "results" / "ungauged_hourly" / "metrics_per_basin.csv", dtype={"basin": str})
+    assert set(per_basin["basin"]) == held_out and set(per_basin["model"]) == set(models)
+    assert (per_basin["n_seeds"] == 3).all()
+    cost = pd.read_csv(out / "results" / "training_cost.csv")
+    assert sorted(cost["model"]) == sorted(models) and (cost["runs"] == 3).all()
+    assert (cost["hours_per_run"] > 0).all()
+    for name in ["fig_nse_cdf.png", "fig_nse_differences.png", "fig_cost_accuracy.png"]:
+        assert (out / "results" / name).is_file(), name
+
+
+def test_cdf_legend_gives_median_nse_and_training_time(tmp_path, monkeypatch):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    labels = []
+    monkeypatch.setattr(plt, "close", lambda fig: labels.extend(
+        t.get_text() for ax in fig.axes if ax.get_legend() for t in ax.get_legend().get_texts()))
+    per_basin = pd.DataFrame({"experiment": "ungauged", "resolution": "1D", "basin": ["a", "b", "a", "b"],
+                              "model": ["fssts_daily", "fssts_daily", "parallel_daily", "parallel_daily"],
+                              "NSE": [0.5, 0.7, 0.6, 0.8]})
+    mr.plot_cdfs(per_basin, tmp_path / "cdf.png", {"fssts_daily": 1.25, "parallel_daily": 0.2})
+    assert labels == ["FSSTS-LSTM (0.600; 1.2 h)", "Persistent (parallel) (0.700; 12 min)"]
