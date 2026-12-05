@@ -44,9 +44,12 @@ def test_periods_are_whole_windows_at_both_resolutions(setup):
 
 def test_full_setup_numbers():
     p = rx.SETUP["periods"]
-    assert _days(p["train_start_date"], p["train_end_date"]) == 13 * 365
-    assert _days(p["validation_start_date"], p["validation_end_date"]) == 5 * 365
-    assert _days(p["test_start_date"], p["test_end_date"]) == 10 * 365
+    assert _days(p["train_start_date"], p["train_end_date"]) == 15 * 365
+    assert _days(p["validation_start_date"], p["validation_end_date"]) == 3 * 365
+    assert _days(p["test_start_date"], p["test_end_date"]) == 2 * 365
+    # water years 1991-2005, 2006-2008 and 2009-2010 (trimmed by leap days to whole 365-d windows)
+    assert (p["train_end_date"], p["validation_start_date"], p["test_start_date"], p["test_end_date"]) == \
+        ("30/09/2005", "01/10/2005", "01/10/2008", "30/09/2010")
     assert len(rx.STATIC_ATTRIBUTES) == 27 and len(set(rx.STATIC_ATTRIBUTES)) == 27
     assert len(rx.DYNAMIC_INPUTS) == 11
 
