@@ -54,9 +54,14 @@ Usage
   ... --models parallel_daily fssts_daily                      # only some models
   PYTHONPATH=$PWD python test/test_configs/hess_note_make_results.py --out-dir ~/hess_note   # afterwards
 
+  Quick check on a few basins (a new --out-dir; same models, settings, periods and seeds):
+  PYTHONPATH=$PWD python test/test_configs/hess_note_run_experiments.py --data-dir /mnt/disk1/CAMELS_US \\
+      --out-dir ~/hess_note_20basins --n-basins 20 --n-folds 5 --gpus 0 1 --check-only
+
 The basins are every basin of the hourly NetCDF file (or of --basin-file, the first time) that has all 27 static
-attributes; the others are listed in <out-dir>/basin_lists/basins_left_out.txt. The 12 folds are drawn once, with a
-fixed random seed, and stored in <out-dir>/basin_lists/folds.csv; later calls reuse both.
+attributes, or with --n-basins a random subset of these drawn with a fixed seed; the basins without complete data are
+listed in <out-dir>/basin_lists/basins_left_out.txt. The folds (12, or --n-folds) are drawn once, with a fixed random
+seed, and stored in <out-dir>/basin_lists/folds.csv; later calls reuse the basins and the folds.
 
 Running the same command again continues where it stopped: complete runs are kept, runs that are trained but not
 tested are only tested, every other run is trained and tested again. Each run's console output is saved in
@@ -82,6 +87,7 @@ SEEDS = [111, 222, 333]
 EXPERIMENT_SEEDS = {"gauged": [111, 222, 333], "ungauged": [111, 222, 333]}
 EXPERIMENTS = ["gauged", "ungauged"]
 FOLD_SEED = 20261205
+SUBSET_SEED = 20261206    # --n-basins: random subset of the basins, reproducible
 
 DYNAMIC_INPUTS = ["convective_fraction", "longwave_radiation", "potential_energy", "potential_evaporation", "pressure",
                   "shortwave_radiation", "specific_humidity", "temperature", "total_precipitation", "wind_u", "wind_v"]
@@ -276,6 +282,12 @@ def read_folds(out_dir: Path) -> dict:
     return folds
 
 
+def stored_n_folds(out_dir: Path):
+    """Number of ungauged folds stored in <out-dir>/basin_lists/folds.csv, or None if not written yet."""
+    folds = read_folds(out_dir)
+    return max(folds.values()) if folds else None
+
+
 def make_folds(basins: list, n_folds: int, seed: int = FOLD_SEED) -> dict:
     """Random partition of the basins into n_folds folds of (almost) equal size, reproducible from the seed."""
     order = sorted(basins)
@@ -337,9 +349,11 @@ def basin_problems(data_dir: Path, basins: list) -> dict:
     return problems
 
 
-def set_basins(out_dir: Path, data_dir: Path, basin_file, n_folds: int):
-    """All basins and folds: stored in <out-dir>/basin_lists the first time and reused afterwards. Returns
-    (basins, left out {basin: problems}, folds {basin: fold})."""
+def set_basins(out_dir: Path, data_dir: Path, basin_file, n_folds: int, n_basins: int = None):
+    """All basins and folds: stored in <out-dir>/basin_lists the first time and reused afterwards. With n_basins, a
+    random subset of that many of the basins with complete data (seed SUBSET_SEED). n_folds is used only when the
+    folds are drawn; afterwards the stored folds decide. Returns (basins, left out {basin: problems},
+    folds {basin: fold})."""
     d = basin_dir(out_dir)
     d.mkdir(parents=True, exist_ok=True)
     stored = d / "all_basins.txt"
@@ -349,6 +363,9 @@ def set_basins(out_dir: Path, data_dir: Path, basin_file, n_folds: int):
                 set(_left_out_ids(d)):
             sys.exit(f"--basin-file lists basins that {stored} does not hold. Use a new --out-dir for another basin "
                      f"set.")
+        if n_basins is not None and n_basins != len(basins):
+            sys.exit(f"{stored} holds {len(basins)} basins, not --n-basins {n_basins}. Use a new --out-dir for another "
+                     f"basin set.")
         left_out = {}
     else:
         if basin_file is not None:
@@ -364,14 +381,24 @@ def set_basins(out_dir: Path, data_dir: Path, basin_file, n_folds: int):
         basins = [b for b in candidates if b not in left_out]
         if not basins:
             sys.exit("No basin has the data the runs need.")
+        if n_basins is not None:
+            if not 1 <= n_basins <= len(basins):
+                sys.exit(f"--n-basins must be between 1 and {len(basins)} (the basins with complete data).")
+            n_eligible = len(basins)
+            basins = sorted(random.Random(SUBSET_SEED).sample(sorted(basins), n_basins))
+            (d / "subset.txt").write_text(f"random subset of {n_basins} of the {n_eligible} basins with complete data "
+                                          f"(seed {SUBSET_SEED})\n")
         stored.write_text("\n".join(basins) + "\n")
         (d / "basins_left_out.txt").write_text("".join(f"{b}: {'; '.join(p)}\n" for b, p in left_out.items()))
     folds = read_folds(out_dir)
     if not folds:
+        if not 2 <= n_folds <= len(basins):
+            sys.exit(f"The number of ungauged folds must be between 2 and {len(basins)} (the number of basins).")
         folds = make_folds(basins, n_folds)
         (d / "folds.csv").write_text("basin,fold\n" + "".join(f"{b},{folds[b]}\n" for b in basins))
     if set(folds) != set(basins):
         sys.exit(f"{d / 'folds.csv'} does not match {stored}. Use a new --out-dir.")
+    n_folds = max(folds.values())
     for k in range(1, n_folds + 1):
         test = [b for b in basins if folds[b] == k]
         train = [b for b in basins if folds[b] != k]
@@ -712,6 +739,11 @@ def main(argv=None):
     parser.add_argument("--folds", type=int, nargs="+", help="ungauged folds to run (default: all)")
     parser.add_argument("--basin-file", type=Path, default=None,
                         help="basins to use (first call only; default: every basin of the hourly NetCDF file)")
+    parser.add_argument("--n-basins", type=int, default=None,
+                        help="use a random subset of this many basins (first call only; drawn with a fixed seed from "
+                             "the basins with complete data)")
+    parser.add_argument("--n-folds", type=int, default=None,
+                        help="number of ungauged folds (first call only; default 12)")
     parser.add_argument("--check-only", action="store_true", help="write and check everything, train nothing")
     parser.add_argument("--smoke-test", action="store_true",
                         help="tiny settings for the repository's 4-basin test data, to check the scripts only")
@@ -721,8 +753,10 @@ def main(argv=None):
     out_dir = args.out_dir.expanduser().resolve()
     data_dir = args.data_dir.expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    if args.folds and any(k < 1 or k > setup["n_folds"] for k in args.folds):
-        sys.exit(f"--folds must be between 1 and {setup['n_folds']}.")
+    k_stored = stored_n_folds(out_dir)
+    if args.n_folds is not None and k_stored is not None and args.n_folds != k_stored:
+        sys.exit(f"{basin_dir(out_dir) / 'folds.csv'} holds {k_stored} folds, not --n-folds {args.n_folds}. Use a new "
+                 f"--out-dir for another number of folds.")
 
     print("=" * 100)
     print("HESS technical note: FSSTS-LSTM, MTS-LSTM and the parallel persistent-state LSTM"
@@ -737,15 +771,22 @@ def main(argv=None):
     if code["changed_code_files"]:
         print("  WARNING: the neuralhydrology code has uncommitted changes (listed above).")
 
-    basins, left_out, folds = set_basins(out_dir, data_dir, args.basin_file, setup["n_folds"])
+    basins, left_out, folds = set_basins(out_dir, data_dir, args.basin_file,
+                                         k_stored or args.n_folds or setup["n_folds"], args.n_basins)
+    setup = dict(setup, n_folds=max(folds.values()))   # the stored folds decide from now on
+    if args.folds and any(k < 1 or k > setup["n_folds"] for k in args.folds):
+        sys.exit(f"--folds must be between 1 and {setup['n_folds']}.")
     n = len(basins)
     p = setup["periods"]
     print(f"\nPeriods: training {p['train_start_date']}-{p['train_end_date']}, validation "
           f"{p['validation_start_date']}-{p['validation_end_date']}, test {p['test_start_date']}-{p['test_end_date']}")
+    subset = basin_dir(out_dir) / "subset.txt"
     print(f"Basins: {n} (in {basin_dir(out_dir) / 'all_basins.txt'})"
+          + (f"; {subset.read_text().strip()}" if subset.is_file() else "")
           + (f"; left out {len(left_out)} without the data they need (basins_left_out.txt)" if left_out else ""))
     sizes = [sum(1 for b in basins if folds[b] == k) for k in range(1, setup["n_folds"] + 1)]
-    print(f"Ungauged folds: {setup['n_folds']} of {min(sizes)}-{max(sizes)} basins (folds.csv)")
+    print(f"Ungauged folds: {setup['n_folds']} of {min(sizes)}-{max(sizes)} basins (folds.csv); each ungauged run "
+          f"trains on {n - max(sizes)}-{n - min(sizes)} basins")
     print("Models: optimizer updates per epoch x LSTM steps in sequence per update (gauged, all basins):")
     ref = cost("parallel_daily", n, setup)
     for model in args.models:
