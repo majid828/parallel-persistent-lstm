@@ -351,4 +351,6 @@ def test_cdf_legend_gives_median_nse_and_training_time(tmp_path, monkeypatch):
                               "model": ["fssts_daily", "fssts_daily", "parallel_daily", "parallel_daily"],
                               "NSE": [0.5, 0.7, 0.6, 0.8]})
     mr.plot_cdfs(per_basin, tmp_path / "cdf.png", {"fssts_daily": 1.25, "parallel_daily": 0.2})
-    assert labels == ["FSSTS-LSTM (0.600; 1.2 h)", "Persistent (parallel) (0.700; 12 min)"]
+    assert labels == ["Parallel persistent LSTM: median = 0.70 (12 min/run)", "FSSTS-LSTM: median = 0.60 (1.2 h/run)",
+                      "CDF = 0.5", "NSE = 0", "NSE = 0.5"]
+    assert (tmp_path / "cdf.pdf").is_file()
