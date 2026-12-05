@@ -34,8 +34,8 @@ Data: the hourly CAMELS-US data set of Gauch et al. (2021): hourly NLDAS-2 forci
 daily means of the same hourly series (NeuralHydrology resamples them), so every model sees the same forcing and
 discharge. Static attributes: the 27 CAMELS attributes of Kratzert et al. (2019, HESS).
 
-Periods (Gauch et al., 2021, trimmed to whole windows): training 4 Oct 1990 - 30 Sep 2003 (13 x 365 d), validation
-1 Oct 2003 - 28 Sep 2008 (5 x 365 d), test 1 Oct 2008 - 28 Sep 2018 (10 x 365 d). The hourly window of 438 h divides
+Periods (water years, trimmed to whole windows): training 5 Oct 1990 - 30 Sep 2005 (15 x 365 d), validation
+1 Oct 2005 - 29 Sep 2008 (3 x 365 d), test 1 Oct 2008 - 30 Sep 2010 (2 x 365 d). The hourly window of 438 h divides
 365 d exactly (20 windows), so the persistent-state models use complete windows at both resolutions and every model is
 trained and scored on exactly the same days.
 
@@ -98,9 +98,9 @@ TARGET = "qobs_mm_per_hour"
 # Everything that depends on the record length. SMOKE (option --smoke-test) is a tiny version for the repository's
 # 4-basin test data (2000-2002); it only checks that the scripts work.
 SETUP = {
-    "periods": {"train_start_date": "04/10/1990", "train_end_date": "30/09/2003",
-                "validation_start_date": "01/10/2003", "validation_end_date": "28/09/2008",
-                "test_start_date": "01/10/2008", "test_end_date": "28/09/2018"},
+    "periods": {"train_start_date": "05/10/1990", "train_end_date": "30/09/2005",          # 15 x 365 d
+                "validation_start_date": "01/10/2005", "validation_end_date": "29/09/2008",  # 3 x 365 d
+                "test_start_date": "01/10/2008", "test_end_date": "30/09/2010"},            # 2 x 365 d
     "window_daily": 365,          # persistent-state window, days
     "window_hourly": 438,         # persistent-state window, hours (365 d = 20 x 438 h)
     "warmup_daily": 365,          # persistent-state evaluation warm-up, days (multiple of window_daily)
