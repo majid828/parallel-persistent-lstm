@@ -101,11 +101,13 @@ def test_unroll_of_date_time_step_results():
 
 @pytest.fixture(scope="module")
 def smoke_runs(tmp_path_factory):
-    """Gauged smoke runs of the hourly FSSTS-LSTM and the parallel persistent-state LSTM on the 4-basin test data."""
+    """Gauged smoke runs on the 4-basin test data: FSSTS-LSTM, MTS-LSTM and the parallel persistent-state LSTM, both
+    resolutions, with the 3 seeds."""
     out = tmp_path_factory.mktemp("hess_smoke")
     cmd = [sys.executable, str(REPO / "test" / "test_configs" / "hess_note_run_experiments.py"), "--smoke-test",
-           "--data-dir", str(DATA_DIR), "--out-dir", str(out), "--gpus", "-1", "--seeds", "111",
-           "--experiments", "gauged", "--models", "fssts_hourly", "parallel_hourly", "parallel_daily"]
+           "--data-dir", str(DATA_DIR), "--out-dir", str(out), "--gpus", "-1", "-1",
+           "--experiments", "gauged", "--models", "fssts_daily", "fssts_hourly", "mts", "parallel_daily",
+           "parallel_hourly"]
     env = {"PYTHONPATH": str(REPO), "PATH": "/usr/bin:/bin"}
     done = subprocess.run(cmd, cwd=REPO, env=env, capture_output=True, text=True, timeout=1800)
     assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
@@ -150,8 +152,36 @@ def test_results_script_runs_on_the_smoke_runs(smoke_runs):
     done = subprocess.run(cmd, cwd=REPO, env=env, capture_output=True, text=True, timeout=1800)
     assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
     text = (smoke_runs / "results" / "RESULTS.md").read_text()
-    assert "## Gauged, hourly (4 basins)" in text and "## Gauged, daily (4 basins)" in text
+    assert "## Gauged hourly (4 basins)" in text and "## Gauged daily (4 basins)" in text
     per_basin = pd.read_csv(smoke_runs / "results" / "gauged_hourly" / "metrics_per_basin.csv", dtype={"basin": str})
-    assert set(per_basin["model"]) == {"fssts_hourly", "parallel_hourly"}
+    assert set(per_basin["model"]) == {"fssts_hourly", "mts", "parallel_hourly"}
     assert per_basin["n_steps"].min() > 0
-    assert (smoke_runs / "results" / "fig_nse_cdf.png").is_file()
+    assert (per_basin["n_seeds"] == 3).all()
+    for name in ["fig_nse_cdf.png", "fig_nse_differences.png", "fig_cost_accuracy.png", "fig_hydrograph_daily.png",
+                 "fig_hydrograph_hourly.png"]:
+        assert (smoke_runs / "results" / name).is_file(), name
+    # every model read the same observations at the same time stamps (daily and hourly test)
+    checks = [line for line in text.splitlines() if line.startswith("Check:")]
+    assert len(checks) == 2
+    for line in checks:
+        difference = float(line.split("results: ")[1].split(" mm/h")[0])
+        assert difference < 1e-6 and "another's: 0 (" in line, line
+
+
+def test_ensemble_mean_is_the_mean_of_the_three_seeds(smoke_runs):
+    """Recompute one basin's ensemble-mean NSE by hand from the three runs' stored predictions."""
+    from neuralhydrology.evaluation.metrics import nse
+    per_basin = pd.read_csv(smoke_runs / "results" / "gauged_hourly" / "metrics_per_basin.csv", dtype={"basin": str})
+    row = per_basin[per_basin["model"] == "parallel_hourly"].iloc[0]
+    start, end = mr.test_window(rx.SMOKE, "1h")
+    sims, obs = [], None
+    for seed in rx.EXPERIMENT_SEEDS["gauged"]:
+        run_dir = sorted((smoke_runs / "runs").glob(f"gauged__parallel_hourly__seed{seed}_*"))[0]
+        with (run_dir / "test" / "model_epoch001" / "test_results.p").open("rb") as fp:
+            df = mr.unroll(pickle.load(fp)[row["basin"]]["1h"]["xr"], rx.TARGET, "1h").loc[start:end]
+        sims.append(df["sim"])
+        obs = df["obs"]
+    ens = pd.concat(sims, axis=1).mean(axis=1)
+    ok = obs.notna() & ens.notna()
+    expected = float(nse(xarray.DataArray(obs[ok].to_numpy()), xarray.DataArray(ens[ok].to_numpy())))
+    assert np.isclose(row["NSE"], expected, rtol=1e-5, atol=1e-6)

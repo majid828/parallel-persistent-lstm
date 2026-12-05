@@ -2,30 +2,47 @@
 """
 Make the tables, statistics and figures of the HESS technical note from the runs of hess_note_run_experiments.py.
 
-For every experiment (gauged, ungauged), resolution (daily, hourly) and model:
+Four tests: gauged daily, gauged hourly, ungauged daily, ungauged hourly. For each test and model:
 
-  1. The test predictions of the seeds are averaged time step by time step (ensemble mean). In the ungauged experiment
-     each basin's predictions come from the runs of the fold in which it was held out.
-  2. Metrics per basin on the test period, with NeuralHydrology's implementations: NSE, KGE, Pearson r, Alpha-NSE
-     (sigma_sim/sigma_obs), Beta-KGE (mu_sim/mu_obs), FHV (top 2 % flows), FLV (bottom 30 %), Peak-Timing (window
-     +-3 days daily, +-12 h hourly; NeuralHydrology defaults). MTS-LSTM is scored on its daily and its hourly output.
-  3. Only basins with results from every model of that experiment and resolution are compared.
-  4. Median over basins per model; the seed spread (median NSE of each single seed); a paired two-sided Wilcoxon
-     signed-rank test of the parallel persistent-state LSTM against each other model on the per-basin values (for FHV,
-     FLV, Peak-Timing the absolute value, for Alpha-NSE and Beta-KGE the distance to 1, so that smaller is better),
-     with Holm's correction over the three comparisons of each metric; the share of basins where the parallel model
-     is better.
-  5. Training cost: optimizer updates per epoch (estimate of the run script), median seconds per epoch and total
-     training hours per run, from the runs' output.log.
+  1. The test predictions of the 3 seeds (111, 222, 333) are averaged time step by time step (ensemble mean; a seed
+     without a value at a time step is left out of that step's mean). In the ungauged tests each basin's predictions
+     come from the 3 runs of the fold in which the basin was held out.
+  2. Metrics of the ensemble mean per basin on the test period, with NeuralHydrology's implementations, on the time
+     steps where observation and prediction are both available: NSE, KGE, Pearson r, Alpha-NSE (sigma_sim/sigma_obs),
+     Beta-KGE (mu_sim/mu_obs), FHV (top 2 % flows, %), FLV (bottom 30 %, %), Peak-Timing (mean absolute lag, in time
+     steps; search window +-3 days for daily and +-12 h for hourly series, NeuralHydrology's defaults). MTS-LSTM is
+     scored on its daily and on its hourly output.
+  3. Only basins with results from every model of a test are compared.
+  4. Per test: the median over basins per model; the seed spread (median NSE of each single seed); a paired two-sided
+     Wilcoxon signed-rank test of the parallel persistent-state LSTM against each other model on the per-basin values
+     (for FHV, FLV and Peak-Timing the absolute value, for Alpha-NSE and Beta-KGE the distance to 1, so that smaller is
+     better), with Holm's correction over the three comparisons of each metric; the share of basins where the parallel
+     model is better.
+  5. Training cost per model: optimizer updates per epoch (estimate of the run script), median seconds per epoch and
+     median training hours per run, from the runs' output.log.
+  6. Check: the observations read from every model's results must agree at every time step (all models read the same
+     data; the results of different models are stored through different code paths, so differences at float32
+     rounding level, below 1e-6 mm/h, are expected); RESULTS.md reports the largest difference and the number of time
+     steps observed in one model's results but missing in another's.
 
-Writes <out-dir>/results/: RESULTS.md (every table), one folder per experiment and resolution with the per-basin
-metrics, the per-seed metrics and the statistics as CSV files, fig_nse_cdf.png (2 x 2 panels) and
-fig_cost_accuracy.png.
+Figures (PNG, 400 dpi, two-column width 7.2 in):
+  fig_nse_cdf.png          CDF of the per-basin NSE, one panel per test, one line per model
+  fig_nse_differences.png  per-basin NSE of the parallel model minus each other model, one panel per test (box:
+                           quartiles and median; whiskers: 1.5 x interquartile range; points beyond not drawn)
+  fig_cost_accuracy.png    median NSE (gauged tests) against training hours per run
+  fig_hydrograph_daily.png / fig_hydrograph_hourly.png
+                           observed and ensemble-mean simulated discharge of a representative gauged basin (the basin
+                           whose NSE with the parallel model is closest to that model's median): the water year with
+                           the largest daily flow, and 10 days around the largest hourly peak
+
+Writes <out-dir>/results/: RESULTS.md (every table), the figures, training_cost.csv, metrics_per_basin_all.csv and one
+folder per test with the per-basin metrics, the per-seed NSE and the statistics.
 
 Usage
   PYTHONPATH=$PWD python test/test_configs/hess_note_make_results.py --out-dir ~/hess_note
-  ... --experiments gauged                 # only the gauged runs
-  ... --allow-missing-seeds                # use the complete seeds of a model even if others are missing
+  ... --experiments gauged                 # only the gauged tests
+  ... --allow-missing-seeds                # use the complete runs of a model even if some seeds or folds are missing
+  ... --hydrograph-basin 01022500          # draw the hydrographs for this basin instead
 """
 import argparse
 import pickle
@@ -51,9 +68,10 @@ RESOLUTIONS = {"1D": {"name": "daily", "models": ["fssts_daily", "mts", "homogen
                       "parallel": "parallel_hourly"}}
 LOG_EPOCH = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+: Epoch (\d+) average loss")
 LOG_START = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+: ### Folder structure created")
-# Okabe-Ito colours (colour-vision safe) and line styles, one per model
+# Okabe-Ito colours (colour-vision safe) and line styles, one per model family; observations in black
 STYLE = {"fssts": ("#E69F00", "-"), "mts": ("#56B4E9", "--"), "homogeneous": ("#009E73", "-."),
          "parallel": ("#D55E00", "-")}
+TESTS = [("gauged", "1D"), ("gauged", "1h"), ("ungauged", "1D"), ("ungauged", "1h")]
 
 
 def family(model: str) -> str:
@@ -62,6 +80,10 @@ def family(model: str) -> str:
 
 def label(model: str) -> str:
     return rx.MODELS[model]["label"]
+
+
+def test_name(experiment: str, freq: str) -> str:
+    return f"{experiment.capitalize()} {RESOLUTIONS[freq]['name']}"
 
 
 # =====================================================================================================================
@@ -76,7 +98,9 @@ def unroll(xr_ds, target: str, freq: str) -> pd.DataFrame:
         sim = sim.mean(dim="samples")
     obs = xr_ds[f"{target}_obs"]
     if "datetime" in xr_ds.coords:
-        return pd.DataFrame({"obs": obs.to_series(), "sim": sim.to_series()})
+        df = pd.DataFrame({"obs": obs.to_series(), "sim": sim.to_series()})
+        df.index = pd.DatetimeIndex(df.index)
+        return df
     dates = pd.DatetimeIndex(xr_ds.coords["date"].values)
     steps = np.asarray(xr_ds.coords["time_step"].values, dtype=np.int64)
     stamps = (dates.values[:, None] + steps[None, :] * pd.Timedelta(freq).to_timedelta64()).reshape(-1)
@@ -87,7 +111,7 @@ def unroll(xr_ds, target: str, freq: str) -> pd.DataFrame:
 
 
 def seconds_per_epoch_and_hours(run_dir: Path):
-    """Median seconds between consecutive epoch lines (validation included) and total training hours of a run."""
+    """Median seconds between consecutive epoch lines (validation included) and training hours of a run."""
     log = run_dir / "output.log"
     stamps, start = [], None
     if log.is_file():
@@ -119,22 +143,11 @@ def find_runs(out_dir: Path, experiment: str, model: str, setup: dict):
     return runs, missing
 
 
-def load_model(runs: dict, freq: str) -> dict:
-    """{basin: DataFrame(obs, sim_<seed> ...)} of one model at one frequency, over all folds."""
-    series = {}
-    for (fold, seed), run_dir in sorted(runs.items(), key=lambda kv: (kv[0][0] or 0, kv[0][1])):
-        weights = sorted(run_dir.glob("model_epoch*.pt"))
-        epoch = int(weights[-1].name[-6:-3])
-        with (run_dir / "test" / f"model_epoch{epoch:03d}" / "test_results.p").open("rb") as fp:
-            results = pickle.load(fp)
-        for basin, by_freq in results.items():
-            if freq not in by_freq:
-                continue
-            df = unroll(by_freq[freq]["xr"], rx.TARGET, freq)
-            entry = series.setdefault(basin, {"obs": df["obs"], "sims": {}})
-            entry["sims"][seed] = df["sim"]
-    return {b: pd.concat([e["obs"].rename("obs"), pd.DataFrame(e["sims"]).add_prefix("sim_")], axis=1)
-            for b, e in series.items()}
+def load_results(run_dir: Path) -> dict:
+    weights = sorted(run_dir.glob("model_epoch*.pt"))
+    epoch = int(weights[-1].name[-6:-3])
+    with (run_dir / "test" / f"model_epoch{epoch:03d}" / "test_results.p").open("rb") as fp:
+        return pickle.load(fp)
 
 
 # =====================================================================================================================
@@ -150,45 +163,72 @@ def test_window(setup: dict, freq: str):
     return start, end
 
 
-def basin_metrics(obs: pd.Series, sim: pd.Series, freq: str) -> dict:
-    """NeuralHydrology's metrics on the time steps where both series are finite."""
+def basin_metrics(obs: pd.Series, sim: pd.Series, freq: str, metrics=METRICS) -> dict:
+    """NeuralHydrology's metrics, each on the time steps where both series are finite (NaN if a metric cannot be
+    computed, e.g. FLV for a basin with zero flow)."""
     import xarray
     from neuralhydrology.evaluation.metrics import calculate_metrics
     from neuralhydrology.utils.errors import AllNaNError
-    pair = pd.concat([obs.rename("o"), sim.rename("s")], axis=1).dropna()
-    out = {m: np.nan for m in METRICS}
-    out["n_steps"] = len(pair)
-    if len(pair) < 2:
+    both = obs.notna() & sim.notna()
+    out = {m: np.nan for m in metrics}
+    out["n_steps"] = int(both.sum())
+    if out["n_steps"] < 2:
         return out
-    full = pd.concat([obs.rename("o"), sim.rename("s")], axis=1)   # keep the time axis regular for peak timing
-    o = xarray.DataArray(full["o"].to_numpy(float), coords={"datetime": full.index}, dims="datetime")
-    s = xarray.DataArray(full["s"].to_numpy(float), coords={"datetime": full.index}, dims="datetime")
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")          # e.g. all-NaN slices inside the peak search
-            out.update(calculate_metrics(o, s, metrics=METRICS, resolution=freq, datetime_coord="datetime"))
-    except (AllNaNError, ValueError, ZeroDivisionError):
-        pass
+    # the full regular time axis is passed: NeuralHydrology drops the missing pairs itself, and its peak timing needs
+    # the time stamps to skip peaks next to gaps
+    o = xarray.DataArray(obs.to_numpy(float), coords={"datetime": obs.index}, dims="datetime")
+    s = xarray.DataArray(sim.to_numpy(float), coords={"datetime": sim.index}, dims="datetime")
+    for metric in metrics:
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                out.update(calculate_metrics(o, s, metrics=[metric], resolution=freq, datetime_coord="datetime"))
+        except (AllNaNError, ValueError, ZeroDivisionError, FloatingPointError):
+            pass
     return out
 
 
-def score(experiment: str, freq: str, data: dict, setup: dict):
-    """Per-basin metrics of the ensemble mean, per-seed metrics, and the common basins."""
+def process_model(experiment: str, model: str, freq: str, runs: dict, setup: dict, obs_ref: dict, check: dict):
+    """Ensemble-mean metrics per basin, NSE per seed, and (gauged) the ensemble-mean series (float32) of one model in
+    one test. The runs are read fold by fold, so that only one fold's results are in memory at a time."""
     start, end = test_window(setup, freq)
-    models = list(data)
-    common = sorted(set.intersection(*[set(d) for d in data.values()]))
-    ens_rows, seed_rows = [], []
-    for basin in common:
-        for model in models:
-            df = data[model][basin].loc[start:end]
-            sims = df.filter(like="sim_")
+    index = pd.date_range(start, end, freq=freq)
+    ens_rows, seed_rows, series = [], [], {}
+    for fold in sorted({f for f, _ in runs}, key=lambda f: f or 0):
+        results = {seed: load_results(run_dir) for (f, seed), run_dir in runs.items() if f == fold}
+        basins = sorted(set().union(*[set(r) for r in results.values()]))
+        for basin in basins:
+            obs, sims = None, {}
+            for seed, res in results.items():
+                if basin not in res or freq not in res[basin]:
+                    continue
+                df = unroll(res[basin][freq]["xr"], rx.TARGET, freq).reindex(index)
+                sims[seed] = df["sim"]
+                obs = df["obs"] if obs is None else obs.combine_first(df["obs"])
+            if obs is None:
+                continue
+            sims = pd.DataFrame(sims)
+            ens = sims.mean(axis=1, skipna=True)
+            # every model reads the same observations: check it
+            if basin in obs_ref:
+                ref = obs_ref[basin].astype(float)
+                both = ref.notna() & obs.notna()
+                diff = float(np.max(np.abs(ref[both].to_numpy() - obs[both].to_numpy()))) if both.any() else 0.0
+                check["max_abs_obs_difference"] = max(check.get("max_abs_obs_difference", 0.0), diff)
+                check["obs_missing_in_a_model"] = check.get("obs_missing_in_a_model", 0) + \
+                    int((ref.notna() != obs.notna()).sum())
+            else:
+                obs_ref[basin] = obs.astype("float32")
             ens_rows.append({"experiment": experiment, "resolution": freq, "model": model, "basin": basin,
-                             "n_seeds": sims.shape[1], **basin_metrics(df["obs"], sims.mean(axis=1, skipna=True),
-                                                                       freq)})
-            for col in sims:
+                             "fold": fold if fold is not None else "", "n_seeds": sims.shape[1],
+                             **basin_metrics(obs, ens, freq)})
+            for seed in sims:
                 seed_rows.append({"experiment": experiment, "resolution": freq, "model": model, "basin": basin,
-                                  "seed": int(col[4:]), **basin_metrics(df["obs"], sims[col], freq)})
-    return pd.DataFrame(ens_rows), pd.DataFrame(seed_rows), common
+                                  "seed": int(seed), **basin_metrics(obs, sims[seed], freq, metrics=["NSE"])})
+            if experiment == "gauged":
+                series[basin] = ens.astype("float32")
+        del results
+    return pd.DataFrame(ens_rows), pd.DataFrame(seed_rows), series
 
 
 def holm(pvalues):
@@ -203,21 +243,24 @@ def holm(pvalues):
 
 
 def paired_tests(per_basin: pd.DataFrame, parallel: str) -> pd.DataFrame:
-    """Parallel persistent-state LSTM against every other model, per metric."""
+    """Parallel persistent-state LSTM against every other model of the test, per metric."""
     from scipy.stats import wilcoxon
     rows = []
     for metric in METRICS:
         wide = per_basin.pivot(index="basin", columns="model", values=metric)
-        others = [m for m in wide.columns if m != parallel]
+        if parallel not in wide:
+            continue
         block = []
-        for other in others:
+        for other in [m for m in wide.columns if m != parallel]:
             pair = wide[[parallel, other]].dropna()
             d_par, d_other = DISTANCE[metric](pair[parallel].to_numpy()), DISTANCE[metric](pair[other].to_numpy())
             diff = d_other - d_par                                   # > 0: parallel better
-            try:
-                p = wilcoxon(diff, zero_method="wilcox", alternative="two-sided").pvalue if np.any(diff != 0) else 1.0
-            except ValueError:
+            if len(pair) == 0:
                 p = np.nan
+            elif not np.any(diff != 0):
+                p = 1.0
+            else:
+                p = float(wilcoxon(diff, zero_method="wilcox", alternative="two-sided").pvalue)
             block.append({"metric": metric, "versus": other, "n_basins": len(pair),
                           "median_parallel": float(np.median(pair[parallel])) if len(pair) else np.nan,
                           "median_other": float(np.median(pair[other])) if len(pair) else np.nan,
@@ -246,32 +289,27 @@ def _pyplot():
 
 
 def plot_cdfs(per_basin: pd.DataFrame, path: Path):
-    """NSE CDFs over basins: rows gauged/ungauged, columns daily/hourly. Basins with NSE < -1 are counted in each
-    curve's start (the x axis starts at -1)."""
+    """NSE CDFs over basins, one panel per test. The x axis starts at -1; basins below are in each curve's start."""
     plt = _pyplot()
     fig, axes = plt.subplots(2, 2, figsize=(7.2, 5.6), sharex=True, sharey=True)
-    letters = iter("abcd")
-    for i, experiment in enumerate(rx.EXPERIMENTS):
-        for j, freq in enumerate(RESOLUTIONS):
-            ax = axes[i, j]
-            sub = per_basin[(per_basin["experiment"] == experiment) & (per_basin["resolution"] == freq)]
-            ax.text(-0.02, 1.04, f"({next(letters)})", transform=ax.transAxes, fontweight="bold", ha="right")
-            if sub.empty:
-                ax.text(0.5, 0.5, "no complete runs", transform=ax.transAxes, ha="center", color="0.4")
-            for model in RESOLUTIONS[freq]["models"]:
-                values = np.sort(sub.loc[sub["model"] == model, "NSE"].dropna().to_numpy())
-                if len(values) == 0:
-                    continue
-                colour, ls = STYLE[family(model)]
-                ax.step(values, np.arange(1, len(values) + 1) / len(values), where="post", color=colour,
-                        linestyle=ls, linewidth=1.3, label=f"{label(model)} ({np.median(values):.3f})")
-            n = sub["basin"].nunique()
-            ax.set_title(f"{experiment.capitalize()}, {RESOLUTIONS[freq]['name']} ({n} basins)", loc="left")
-            ax.set_xlim(-1.0, 1.0)
-            ax.set_ylim(0, 1)
-            ax.grid(alpha=0.25, linewidth=0.5)
-            if not sub.empty:
-                ax.legend(loc="upper left", title="model (median NSE)", title_fontsize=7)
+    for ax, (experiment, freq), letter in zip(axes.flat, TESTS, "abcd"):
+        sub = per_basin[(per_basin["experiment"] == experiment) & (per_basin["resolution"] == freq)]
+        ax.text(-0.02, 1.04, f"({letter})", transform=ax.transAxes, fontweight="bold", ha="right")
+        if sub.empty:
+            ax.text(0.5, 0.5, "no complete runs", transform=ax.transAxes, ha="center", color="0.4")
+        for model in RESOLUTIONS[freq]["models"]:
+            values = np.sort(sub.loc[sub["model"] == model, "NSE"].dropna().to_numpy())
+            if len(values) == 0:
+                continue
+            colour, ls = STYLE[family(model)]
+            ax.step(values, np.arange(1, len(values) + 1) / len(values), where="post", color=colour, linestyle=ls,
+                    linewidth=1.3, label=f"{label(model)} ({np.median(values):.3f})")
+        ax.set_title(f"{test_name(experiment, freq)} ({sub['basin'].nunique()} basins)", loc="left")
+        ax.set_xlim(-1.0, 1.0)
+        ax.set_ylim(0, 1)
+        ax.grid(alpha=0.25, linewidth=0.5)
+        if not sub.empty:
+            ax.legend(loc="upper left", title="model (median NSE)", title_fontsize=7)
     for ax in axes[1, :]:
         ax.set_xlabel("NSE (test period)")
     for ax in axes[:, 0]:
@@ -281,11 +319,45 @@ def plot_cdfs(per_basin: pd.DataFrame, path: Path):
     plt.close(fig)
 
 
+def plot_differences(per_basin: pd.DataFrame, path: Path):
+    """Per-basin NSE of the parallel model minus each other model (positive: parallel better), one panel per test."""
+    plt = _pyplot()
+    fig, axes = plt.subplots(2, 2, figsize=(7.2, 5.4))
+    for ax, (experiment, freq), letter in zip(axes.flat, TESTS, "abcd"):
+        sub = per_basin[(per_basin["experiment"] == experiment) & (per_basin["resolution"] == freq)]
+        wide = sub.pivot(index="basin", columns="model", values="NSE")
+        par = RESOLUTIONS[freq]["parallel"]
+        others = [m for m in RESOLUTIONS[freq]["models"] if m != par and m in wide]
+        ax.text(-0.02, 1.04, f"({letter})", transform=ax.transAxes, fontweight="bold", ha="right")
+        ax.set_title(f"{test_name(experiment, freq)} ({len(wide)} basins)", loc="left")
+        ax.axhline(0, color="black", linewidth=0.8)
+        if par in wide and others:
+            diffs = [(wide[par] - wide[o]).dropna().to_numpy() for o in others]
+            box = ax.boxplot(diffs, widths=0.55, showfliers=False, patch_artist=True,
+                             medianprops={"color": "black", "linewidth": 1.2})
+            for patch, other in zip(box["boxes"], others):
+                patch.set_facecolor(STYLE[family(other)][0])
+                patch.set_alpha(0.6)
+            # tick label: the other model, and the share of basins where the parallel model has the higher NSE
+            ax.set_xticks(range(1, len(others) + 1),
+                          [f"vs {label(o)}\n({np.mean(d > 0) * 100:.0f} % of basins better)"
+                           for o, d in zip(others, diffs)])
+        else:
+            ax.set_xticks([])
+            ax.text(0.5, 0.5, "no complete runs", transform=ax.transAxes, ha="center", color="0.4")
+        ax.grid(axis="y", alpha=0.25, linewidth=0.5)
+    for ax in axes[:, 0]:
+        ax.set_ylabel("NSE of parallel model minus\nNSE of other model (per basin)")
+    fig.tight_layout()
+    fig.savefig(path, bbox_inches="tight")
+    plt.close(fig)
+
+
 def plot_cost_accuracy(table: pd.DataFrame, path: Path):
-    """Median NSE (gauged) against median training hours per run, one panel per resolution."""
+    """Median NSE of the gauged tests against median training hours per run, one panel per resolution."""
     plt = _pyplot()
     fig, axes = plt.subplots(1, 2, figsize=(7.2, 2.8))
-    for ax, freq in zip(axes, RESOLUTIONS):
+    for ax, freq, letter in zip(axes, RESOLUTIONS, "ab"):
         sub = table[(table["experiment"] == "gauged") & (table["resolution"] == freq)]
         for _, row in sub.iterrows():
             colour, _ = STYLE[family(row["model"])]
@@ -294,9 +366,53 @@ def plot_cost_accuracy(table: pd.DataFrame, path: Path):
                         xytext=(4, 3), fontsize=7)
         ax.set_xscale("log")
         ax.set_xlabel("Training time per run (h, log scale)")
-        ax.set_ylabel("Median NSE, gauged test")
-        ax.set_title(f"{RESOLUTIONS[freq]['name'].capitalize()}", loc="left")
+        ax.set_ylabel("Median NSE (gauged test)")
+        ax.text(-0.02, 1.04, f"({letter})", transform=ax.transAxes, fontweight="bold", ha="right")
+        ax.set_title(f"Gauged {RESOLUTIONS[freq]['name']}", loc="left")
         ax.grid(alpha=0.25, linewidth=0.5)
+    fig.tight_layout()
+    fig.savefig(path, bbox_inches="tight")
+    plt.close(fig)
+
+
+def representative_basin(per_basin: pd.DataFrame, freq: str):
+    """Gauged basin whose NSE with the parallel model is closest to that model's median NSE."""
+    sub = per_basin[(per_basin["experiment"] == "gauged") & (per_basin["resolution"] == freq)
+                    & (per_basin["model"] == RESOLUTIONS[freq]["parallel"])].dropna(subset=["NSE"])
+    if sub.empty:
+        return None
+    return sub.loc[(sub["NSE"] - sub["NSE"].median()).abs().idxmin(), "basin"]
+
+
+def plot_hydrograph(basin: str, freq: str, obs: pd.Series, sims: dict, per_basin: pd.DataFrame, path: Path):
+    """Observed and ensemble-mean simulated discharge of one gauged basin: the water year (1 Oct - 30 Sep) with the
+    largest daily flow, or 10 days around the largest hourly peak (3 days before, 7 after)."""
+    plt = _pyplot()
+    obs = obs.astype(float)
+    peak = obs.idxmax()
+    if freq == "1D":
+        wy_start = pd.Timestamp(peak.year if peak.month >= 10 else peak.year - 1, 10, 1)
+        window = (wy_start, wy_start + pd.DateOffset(years=1) - pd.Timedelta(days=1))
+    else:
+        window = (peak - pd.Timedelta(days=3), peak + pd.Timedelta(days=7))
+    fig, ax = plt.subplots(figsize=(7.2, 2.8))
+    ax.plot(obs.loc[window[0]:window[1]], color="black", linewidth=1.4, label="Observed")
+    sub = per_basin[(per_basin["experiment"] == "gauged") & (per_basin["resolution"] == freq)
+                    & (per_basin["basin"] == basin)].set_index("model")
+    for model in RESOLUTIONS[freq]["models"]:
+        if model not in sims:
+            continue
+        colour, ls = STYLE[family(model)]
+        nse = sub.loc[model, "NSE"] if model in sub.index else np.nan
+        ax.plot(sims[model].astype(float).loc[window[0]:window[1]], color=colour, linestyle=ls, linewidth=1.1,
+                label=f"{label(model)} (NSE {nse:.2f})")
+    ax.set_ylabel("Discharge (mm h$^{-1}$" + (", daily mean)" if freq == "1D" else ")"))
+    ax.grid(alpha=0.25, linewidth=0.5)
+    # legend above the axes, so that it never covers the hydrograph
+    ax.legend(loc="lower left", bbox_to_anchor=(0.0, 1.02), ncol=3, borderaxespad=0.0,
+              title=f"Basin {basin}, gauged {RESOLUTIONS[freq]['name']} test, ensemble mean of 3 seeds "
+                    f"(NSE over the whole test period)", title_fontsize=7, alignment="left")
+    fig.autofmt_xdate()
     fig.tight_layout()
     fig.savefig(path, bbox_inches="tight")
     plt.close(fig)
@@ -314,7 +430,7 @@ def fmt(x, digits=3):
 
 def md_table(df: pd.DataFrame) -> list:
     cols = list(df.columns)
-    lines = ["| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
+    lines = ["| " + " | ".join(str(c) for c in cols) + " |", "|" + "---|" * len(cols)]
     for _, row in df.iterrows():
         lines.append("| " + " | ".join(fmt(row[c]) for c in cols) + " |")
     return lines + [""]
@@ -326,26 +442,28 @@ def main(argv=None):
     parser.add_argument("--experiments", nargs="+", choices=rx.EXPERIMENTS, default=rx.EXPERIMENTS)
     parser.add_argument("--allow-missing-seeds", action="store_true",
                         help="use the complete runs of a model even if some seeds or folds are missing")
+    parser.add_argument("--hydrograph-basin", default=None, help="basin of the hydrograph figures (8-digit id)")
     parser.add_argument("--smoke-test", action="store_true", help="results of a --smoke-test run")
     args = parser.parse_args(argv)
     setup = rx.SMOKE if args.smoke_test else rx.SETUP
     out_dir = args.out_dir.expanduser().resolve()
     res_dir = out_dir / "results"
     res_dir.mkdir(parents=True, exist_ok=True)
+    n_basins = len(rx.read_basin_file(rx.basin_dir(out_dir) / "all_basins.txt"))
 
     md = ["# HESS technical note: results", "",
           f"Made {datetime.now():%Y-%m-%d %H:%M} by hess_note_make_results.py from `{out_dir / 'runs'}`.", ""]
     env = out_dir / "environment.txt"
     if env.is_file():
         md += ["Environment of the runs:", "", "```", env.read_text().strip(), "```", ""]
-    md += ["Values: metrics of the ensemble mean (seeds averaged time step by time step) per basin on the test period, "
-           "median over the basins that every model of the panel has. Peak-Timing in time steps (days or hours). "
-           "Wilcoxon: parallel persistent-state LSTM against each other model, two-sided, Holm-corrected over the "
-           "three comparisons of a metric; 'share better' = share of basins where the parallel model is better "
-           "(|FHV|, |FLV|, |Peak-Timing|, |Alpha-NSE - 1|, |Beta-KGE - 1| smaller; NSE, KGE, r larger).", ""]
+    md += ["Values: metrics of the ensemble mean (the 3 seeds averaged time step by time step) per basin on the test "
+           "period, median over the basins that every model of the test has. FHV and FLV in %, Peak-Timing in time "
+           "steps (days or hours). Wilcoxon: parallel persistent-state LSTM against each other model, paired, "
+           "two-sided, Holm-corrected over the three comparisons of a metric; share_parallel_better = share of basins "
+           "where the parallel model is better (NSE, KGE, r larger; |FHV|, |FLV|, |Peak-Timing|, |Alpha-NSE - 1|, "
+           "|Beta-KGE - 1| smaller).", ""]
 
-    all_basin, all_seed, cost_rows = [], [], []
-    n_basins = len(rx.read_basin_file(rx.basin_dir(out_dir) / "all_basins.txt"))
+    all_basin, cost_rows, series_store = [], [], {}
     for experiment in args.experiments:
         runs = {}
         for model in rx.MODEL_ORDER:
@@ -354,11 +472,6 @@ def main(argv=None):
                 found = {}
             if found:
                 runs[model] = found
-            if missing:
-                md += [f"- {experiment} {model}: {len(missing)} run(s) not complete"
-                       + ("" if args.allow_missing_seeds else " -- model left out (use --allow-missing-seeds)")
-                       + f", e.g. {missing[0]}"]
-            if found:
                 timing = [seconds_per_epoch_and_hours(r) for r in found.values()]
                 updates, steps = rx.cost(model, n_basins, setup)
                 cost_rows.append({"experiment": experiment, "model": model, "runs": len(found),
@@ -366,54 +479,88 @@ def main(argv=None):
                                   "sec_per_epoch": float(np.nanmedian([t[0] for t in timing])),
                                   "hours_per_run": float(np.nanmedian([t[1] for t in timing])),
                                   "train_hours_total": float(np.nansum([t[1] for t in timing]))})
+            if missing:
+                md += [f"- {experiment} {model}: {len(missing)} run(s) not complete"
+                       + ("" if args.allow_missing_seeds else " -- model left out (use --allow-missing-seeds)")
+                       + f", e.g. {missing[0]}"]
         md += [""]
         for freq, spec in RESOLUTIONS.items():
+            name = test_name(experiment, freq)
             models = [m for m in spec["models"] if m in runs]
-            print(f"{experiment} {spec['name']}: reading {len(models)} model(s) ...", flush=True)
             if not models:
-                md += [f"## {experiment.capitalize()}, {spec['name']}: no complete runs", ""]
+                md += [f"## {name}: no complete runs", ""]
                 continue
-            data = {m: load_model(runs[m], freq) for m in models}
-            per_basin, per_seed, common = score(experiment, freq, data, setup)
+            obs_ref, check, ens_parts, seed_parts, sims = {}, {}, [], [], {}
+            for model in models:
+                print(f"{name}: {model} ...", flush=True)
+                ens, seeds, series = process_model(experiment, model, freq, runs[model], setup, obs_ref, check)
+                ens_parts.append(ens)
+                seed_parts.append(seeds)
+                if series:
+                    sims[model] = series
+            per_basin = pd.concat(ens_parts, ignore_index=True)
+            per_seed = pd.concat(seed_parts, ignore_index=True)
+            # compare only basins that every model of the test has
+            counts = per_basin.groupby("basin")["model"].nunique()
+            common = sorted(counts[counts == len(models)].index)
+            per_basin = per_basin[per_basin["basin"].isin(common)]
+            per_seed = per_seed[per_seed["basin"].isin(common)]
             out = res_dir / f"{experiment}_{spec['name']}"
             out.mkdir(exist_ok=True)
             per_basin.to_csv(out / "metrics_per_basin.csv", index=False, float_format="%.6g")
-            per_seed.to_csv(out / "metrics_per_seed.csv", index=False, float_format="%.6g")
+            per_seed.to_csv(out / "nse_per_seed.csv", index=False, float_format="%.6g")
             all_basin.append(per_basin)
-            all_seed.append(per_seed)
+            if experiment == "gauged":
+                series_store[freq] = {"obs": obs_ref, "sims": sims}
             med = per_basin.groupby("model")[METRICS].median().reindex(models)
             med.insert(0, "model", [label(m) for m in models])
             spread = (per_seed.groupby(["model", "seed"])["NSE"].median().groupby("model")
                       .agg(["mean", "min", "max"]).reindex(models))
             spread.insert(0, "model", [label(m) for m in models])
-            md += [f"## {experiment.capitalize()}, {spec['name']} ({len(common)} basins)", "",
-                   "Median over basins:", ""] + md_table(med.reset_index(drop=True))
-            md += ["Seed spread of the median NSE (single seeds):", ""] + \
-                md_table(spread.reset_index(drop=True).rename(columns={"mean": "mean", "min": "min", "max": "max"}))
+            md += [f"## {name} ({len(common)} basins)", "", "Median over basins:", ""] + \
+                md_table(med.reset_index(drop=True))
+            md += ["Seed spread: median NSE over basins of each single seed (mean, min, max over the 3 seeds):", ""] + \
+                md_table(spread.reset_index(drop=True))
             if spec["parallel"] in models and len(models) > 1:
                 tests = paired_tests(per_basin, spec["parallel"])
                 tests.to_csv(out / "wilcoxon_parallel_vs_others.csv", index=False, float_format="%.6g")
                 show = tests.copy()
                 show["versus"] = show["versus"].map(label)
                 md += ["Parallel persistent-state LSTM against the others:", ""] + md_table(show)
+            md += [f"Check: largest difference between the observations read from the models' results: "
+                   f"{check.get('max_abs_obs_difference', 0.0):.3g} mm/h; time steps observed in one model's results "
+                   f"and missing in another's: {check.get('obs_missing_in_a_model', 0)} (expected: a difference at "
+                   f"float32 rounding level, below 1e-6, and 0 missing time steps).", ""]
     if all_basin:
         per_basin = pd.concat(all_basin, ignore_index=True)
         per_basin.to_csv(res_dir / "metrics_per_basin_all.csv", index=False, float_format="%.6g")
         plot_cdfs(per_basin, res_dir / "fig_nse_cdf.png")
-        md += ["Figure: `fig_nse_cdf.png` (NSE CDFs).", ""]
+        plot_differences(per_basin, res_dir / "fig_nse_differences.png")
+        md += ["## Figures", "", "- `fig_nse_cdf.png`: NSE CDFs, one panel per test.",
+               "- `fig_nse_differences.png`: per-basin NSE of the parallel model minus each other model."]
+        for freq, store in series_store.items():
+            basin = args.hydrograph_basin or representative_basin(per_basin, freq)
+            if basin is None or basin not in store["obs"]:
+                continue
+            name = RESOLUTIONS[freq]["name"]
+            plot_hydrograph(basin, freq, store["obs"][basin],
+                            {m: s[basin] for m, s in store["sims"].items() if basin in s}, per_basin,
+                            res_dir / f"fig_hydrograph_{name}.png")
+            md += [f"- `fig_hydrograph_{name}.png`: basin {basin}, gauged {name} test."]
+        md += [""]
     if cost_rows:
         cost = pd.DataFrame(cost_rows)
         cost.to_csv(res_dir / "training_cost.csv", index=False, float_format="%.6g")
         show = cost.copy()
         show["model"] = [f"{m} ({label(m)})" for m in show["model"]]
-        md += ["## Training cost", "", "Updates per epoch and steps per update: estimates of the run script for the "
-               "gauged experiment. Seconds per epoch (validation epochs included) and hours per run: medians over the "
-               "runs, from output.log.", ""] + md_table(show)
+        md += ["## Training cost", "", "updates_per_epoch and steps_per_update: estimates of the run script (all "
+               "basins). sec_per_epoch (validation epochs included) and hours_per_run: medians over the runs, from "
+               "output.log; train_hours_total: sum over the runs.", ""] + md_table(show)
         if all_basin:
-            med = (per_basin.groupby(["experiment", "resolution", "model"])["NSE"].median().reset_index())
+            med = per_basin.groupby(["experiment", "resolution", "model"])["NSE"].median().reset_index()
             joined = med.merge(cost[["experiment", "model", "hours_per_run"]], on=["experiment", "model"])
             plot_cost_accuracy(joined, res_dir / "fig_cost_accuracy.png")
-            md += ["Figure: `fig_cost_accuracy.png` (median NSE against training time).", ""]
+            md += ["- `fig_cost_accuracy.png`: median NSE of the gauged tests against training hours per run.", ""]
     (res_dir / "RESULTS.md").write_text("\n".join(md) + "\n")
     print(f"Written: {res_dir / 'RESULTS.md'}")
 

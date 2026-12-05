@@ -4,11 +4,16 @@ Train and test every run of the HESS technical note on parallel persistent-state
 
     FSSTS-LSTM  vs  MTS-LSTM  vs  persistent-state LSTM (homogeneous)  vs  persistent-state LSTM (parallel)
 
-at daily and at hourly resolution, in gauged and in ungauged basins:
+at daily and at hourly resolution, in gauged and in ungauged basins -- four tests:
 
-    gauged     all basins in training; scored on the test period (temporal split)                    5 seeds
-    ungauged   12-fold cross-validation over basins: train on 11 folds, score the held-out fold in the
-               test period (out of sample in space and time, k = 12 as in Kratzert et al., 2019, WRR)  3 seeds
+    gauged daily, gauged hourly       all basins in training; scored on the test period (temporal split)
+    ungauged daily, ungauged hourly   12-fold cross-validation over basins: train on 11 folds, score the held-out
+                                      fold in the test period (out of sample in space and time, k = 12 as in
+                                      Kratzert et al., 2019, WRR)
+
+Every run is repeated with 3 random seeds (111, 222, 333); hess_note_make_results.py averages the predictions of the
+3 seeds time step by time step before computing any metric. Runs: 7 models x 3 seeds = 21 gauged runs and
+7 models x 12 folds x 3 seeds = 252 ungauged runs (MTS-LSTM gives the daily and the hourly predictions in one run).
 
 Models (one run each per seed and, for ungauged, per fold):
 
@@ -72,8 +77,8 @@ from pathlib import Path
 # The experiments
 # =====================================================================================================================
 
-SEEDS = [111, 222, 333, 444, 555]
-EXPERIMENT_SEEDS = {"gauged": [111, 222, 333, 444, 555], "ungauged": [111, 222, 333]}
+SEEDS = [111, 222, 333]
+EXPERIMENT_SEEDS = {"gauged": [111, 222, 333], "ungauged": [111, 222, 333]}
 EXPERIMENTS = ["gauged", "ungauged"]
 FOLD_SEED = 20261205
 
@@ -699,7 +704,7 @@ def main(argv=None):
     parser.add_argument("--experiments", nargs="+", choices=EXPERIMENTS, default=EXPERIMENTS)
     parser.add_argument("--models", nargs="+", choices=MODEL_ORDER, default=MODEL_ORDER)
     parser.add_argument("--seeds", type=int, nargs="+", choices=SEEDS,
-                        help="default: 5 seeds for gauged, the first 3 for ungauged")
+                        help="default: 111 222 333 (both experiments)")
     parser.add_argument("--folds", type=int, nargs="+", help="ungauged folds to run (default: all)")
     parser.add_argument("--basin-file", type=Path, default=None,
                         help="basins to use (first call only; default: every basin of the hourly NetCDF file)")
