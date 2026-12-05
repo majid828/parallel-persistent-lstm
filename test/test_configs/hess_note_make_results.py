@@ -7,8 +7,8 @@ FSSTS-LSTM, MTS-LSTM and the parallel persistent-state LSTM (the homogeneous per
 run and is named with --models). For each test and model:
 
   1. The test predictions of the 3 seeds (111, 222, 333) are averaged time step by time step (ensemble mean; a seed
-     without a value at a time step is left out of that step's mean). In the ungauged tests each basin's predictions
-     come from the 3 runs of the fold in which the basin was held out.
+     without a value at a time step is left out of that step's mean). Gauged tests: the training basins; ungauged
+     tests: the held-out basins, never used in training, scored with the same 3 trained models.
   2. Metrics of the ensemble mean per basin on the test period, with NeuralHydrology's implementations, on the time
      steps where observation and prediction are both available: NSE, KGE, Pearson r, Alpha-NSE (sigma_sim/sigma_obs),
      Beta-KGE (mu_sim/mu_obs), FHV (top 2 % flows, %), FLV (bottom 30 %, %), Peak-Timing (mean absolute lag, in time
@@ -132,16 +132,15 @@ def seconds_per_epoch_and_hours(run_dir: Path):
 
 
 def find_runs(out_dir: Path, experiment: str, model: str, setup: dict):
-    """{(fold, seed): run_dir} of the complete runs and the list of missing ones."""
+    """{seed: run_dir} of the complete runs of one test and the list of missing ones. The ungauged test of a seed is
+    always the one of that seed's gauged (training) run."""
     runs, missing = {}, []
-    folds = [None] if experiment == "gauged" else list(range(1, setup["n_folds"] + 1))
-    for fold in folds:
-        for seed in rx.EXPERIMENT_SEEDS[experiment]:
-            run_dir, reason = rx.find_complete_run(out_dir / "runs", experiment, fold, model, seed, out_dir, setup)
-            if run_dir is None:
-                missing.append(f"{rx.run_name(experiment, fold, model, seed)} ({reason})")
-            else:
-                runs[(fold, seed)] = run_dir
+    for seed in rx.SEEDS:
+        run_dir, reason = rx.find_complete_run(out_dir / "runs", experiment, model, seed, out_dir, setup)
+        if run_dir is None:
+            missing.append(f"{rx.run_name(experiment, model, seed)} ({reason})")
+        else:
+            runs[seed] = run_dir
     return runs, missing
 
 
@@ -192,12 +191,12 @@ def basin_metrics(obs: pd.Series, sim: pd.Series, freq: str, metrics=METRICS) ->
 
 def process_model(experiment: str, model: str, freq: str, runs: dict, setup: dict, obs_ref: dict, check: dict):
     """Ensemble-mean metrics per basin, NSE per seed, and (gauged) the ensemble-mean series (float32) of one model in
-    one test. The runs are read fold by fold, so that only one fold's results are in memory at a time."""
+    one test. runs: {seed: run_dir}."""
     start, end = test_window(setup, freq)
     index = pd.date_range(start, end, freq=freq)
     ens_rows, seed_rows, series = [], [], {}
-    for fold in sorted({f for f, _ in runs}, key=lambda f: f or 0):
-        results = {seed: load_results(run_dir) for (f, seed), run_dir in runs.items() if f == fold}
+    if runs:
+        results = {seed: load_results(run_dir) for seed, run_dir in runs.items()}
         basins = sorted(set().union(*[set(r) for r in results.values()]))
         for basin in basins:
             obs, sims = None, {}
@@ -222,7 +221,7 @@ def process_model(experiment: str, model: str, freq: str, runs: dict, setup: dic
             else:
                 obs_ref[basin] = obs.astype("float32")
             ens_rows.append({"experiment": experiment, "resolution": freq, "model": model, "basin": basin,
-                             "fold": fold if fold is not None else "", "n_seeds": sims.shape[1],
+                             "n_seeds": sims.shape[1],
                              **basin_metrics(obs, ens, freq)})
             for seed in sims:
                 seed_rows.append({"experiment": experiment, "resolution": freq, "model": model, "basin": basin,
@@ -445,17 +444,16 @@ def main(argv=None):
     parser.add_argument("--models", nargs="+", choices=rx.MODEL_ORDER, default=rx.DEFAULT_MODELS,
                         help=f"models to compare (default: {' '.join(rx.DEFAULT_MODELS)})")
     parser.add_argument("--allow-missing-seeds", action="store_true",
-                        help="use the complete runs of a model even if some seeds or folds are missing")
+                        help="use the complete runs of a model even if some seeds are missing")
     parser.add_argument("--hydrograph-basin", default=None, help="basin of the hydrograph figures (8-digit id)")
     parser.add_argument("--smoke-test", action="store_true", help="results of a --smoke-test run")
     args = parser.parse_args(argv)
     setup = rx.SMOKE if args.smoke_test else rx.SETUP
     out_dir = args.out_dir.expanduser().resolve()
-    if rx.stored_n_folds(out_dir):   # the folds drawn by the run script (12 unless it was given --n-folds)
-        setup = dict(setup, n_folds=rx.stored_n_folds(out_dir))
     res_dir = out_dir / "results"
     res_dir.mkdir(parents=True, exist_ok=True)
-    n_basins = len(rx.read_basin_file(rx.basin_dir(out_dir) / "all_basins.txt"))
+    n_basins = len(rx.read_basin_file(rx.train_basin_file(out_dir)))
+    n_held_out = len(rx.read_basin_file(rx.ungauged_basin_file(out_dir)))
 
     md = ["# HESS technical note: results", "",
           f"Made {datetime.now():%Y-%m-%d %H:%M} by hess_note_make_results.py from `{out_dir / 'runs'}`.", ""]
@@ -463,8 +461,8 @@ def main(argv=None):
     if env.is_file():
         md += ["Environment of the runs:", "", "```", env.read_text().strip(), "```", ""]
     subset = rx.basin_dir(out_dir) / "subset.txt"
-    md += [f"Basins: {n_basins}" + (f" ({subset.read_text().strip()})" if subset.is_file() else "")
-           + f"; ungauged tests: {setup['n_folds']} folds.", ""]
+    md += [f"Basins: {n_basins} training basins (gauged tests) and {n_held_out} held-out basins, never used in "
+           f"training (ungauged tests)" + (f"; {subset.read_text().strip()}" if subset.is_file() else "") + ".", ""]
     md += ["Values: metrics of the ensemble mean (the 3 seeds averaged time step by time step) per basin on the test "
            "period, median over the basins that every model of the test has. FHV and FLV in %, Peak-Timing in time "
            "steps (days or hours). Wilcoxon: parallel persistent-state LSTM against each other model, paired, "
@@ -481,6 +479,7 @@ def main(argv=None):
                 found = {}
             if found:
                 runs[model] = found
+            if found and experiment == "gauged":   # the training runs; the ungauged test trains nothing
                 timing = [seconds_per_epoch_and_hours(r) for r in found.values()]
                 updates, steps = rx.cost(model, n_basins, setup)
                 cost_rows.append({"experiment": experiment, "model": model, "runs": len(found),
