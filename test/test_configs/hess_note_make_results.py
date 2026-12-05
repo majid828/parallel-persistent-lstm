@@ -451,6 +451,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     setup = rx.SMOKE if args.smoke_test else rx.SETUP
     out_dir = args.out_dir.expanduser().resolve()
+    if rx.stored_n_folds(out_dir):   # the folds drawn by the run script (12 unless it was given --n-folds)
+        setup = dict(setup, n_folds=rx.stored_n_folds(out_dir))
     res_dir = out_dir / "results"
     res_dir.mkdir(parents=True, exist_ok=True)
     n_basins = len(rx.read_basin_file(rx.basin_dir(out_dir) / "all_basins.txt"))
@@ -460,6 +462,9 @@ def main(argv=None):
     env = out_dir / "environment.txt"
     if env.is_file():
         md += ["Environment of the runs:", "", "```", env.read_text().strip(), "```", ""]
+    subset = rx.basin_dir(out_dir) / "subset.txt"
+    md += [f"Basins: {n_basins}" + (f" ({subset.read_text().strip()})" if subset.is_file() else "")
+           + f"; ungauged tests: {setup['n_folds']} folds.", ""]
     md += ["Values: metrics of the ensemble mean (the 3 seeds averaged time step by time step) per basin on the test "
            "period, median over the basins that every model of the test has. FHV and FLV in %, Peak-Timing in time "
            "steps (days or hours). Wilcoxon: parallel persistent-state LSTM against each other model, paired, "

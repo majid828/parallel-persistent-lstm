@@ -193,3 +193,68 @@ def test_ensemble_mean_is_the_mean_of_the_three_seeds(smoke_runs):
     ok = obs.notna() & ens.notna()
     expected = float(nse(xarray.DataArray(obs[ok].to_numpy()), xarray.DataArray(ens[ok].to_numpy())))
     assert np.isclose(row["NSE"], expected, rtol=1e-5, atol=1e-6)
+
+
+def _run_script(args, timeout=1800):
+    cmd = [sys.executable, str(REPO / "test" / "test_configs" / "hess_note_run_experiments.py"), "--smoke-test",
+           "--data-dir", str(DATA_DIR)] + args
+    env = {"PYTHONPATH": str(REPO), "PATH": "/usr/bin:/bin"}
+    return subprocess.run(cmd, cwd=REPO, env=env, capture_output=True, text=True, timeout=timeout)
+
+
+def test_basin_subset_and_number_of_folds_are_stored_and_reused(tmp_path):
+    out = tmp_path / "subset"
+    done = _run_script(["--out-dir", str(out), "--n-basins", "3", "--n-folds", "3", "--gpus", "-1", "--check-only"])
+    assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
+    basins = rx.read_basin_file(rx.basin_dir(out) / "all_basins.txt")
+    assert len(basins) == 3 and basins == sorted(basins)
+    assert set(basins) <= set(rx.read_basin_file(REPO / "test" / "test_data" / "4_basins_test_set.txt"))
+    folds = rx.read_folds(out)
+    assert set(folds) == set(basins) and sorted(folds.values()) == [1, 2, 3]
+    assert rx.stored_n_folds(out) == 3
+    assert "random subset of 3 of the 4 basins" in (rx.basin_dir(out) / "subset.txt").read_text()
+    assert "Ungauged folds: 3 of 1-1 basins" in done.stdout
+    assert len(list((out / "configs").glob("ungauged_fold*.yml"))) == 3 * len(rx.DEFAULT_MODELS) * 3
+    assert len(list((out / "configs").glob("gauged__*.yml"))) == len(rx.DEFAULT_MODELS) * 3
+    # the same subset again from the same seed
+    again = tmp_path / "subset_again"
+    assert _run_script(["--out-dir", str(again), "--n-basins", "3", "--n-folds", "3", "--gpus", "-1",
+                        "--check-only"]).returncode == 0
+    assert rx.read_basin_file(rx.basin_dir(again) / "all_basins.txt") == basins
+    assert rx.read_folds(again) == folds
+    # later calls reuse the stored basins and folds; other values need a new --out-dir
+    done = _run_script(["--out-dir", str(out), "--gpus", "-1", "--check-only"])
+    assert done.returncode == 0 and "Ungauged folds: 3 of 1-1 basins" in done.stdout
+    assert rx.read_basin_file(rx.basin_dir(out) / "all_basins.txt") == basins
+    done = _run_script(["--out-dir", str(out), "--n-basins", "4", "--gpus", "-1", "--check-only"])
+    assert done.returncode != 0 and "new --out-dir" in done.stderr
+    done = _run_script(["--out-dir", str(out), "--n-folds", "2", "--gpus", "-1", "--check-only"])
+    assert done.returncode != 0 and "new --out-dir" in done.stderr
+    done = _run_script(["--out-dir", str(out), "--folds", "4", "--gpus", "-1", "--check-only"])
+    assert done.returncode != 0 and "--folds must be between 1 and 3" in done.stderr
+    # impossible values
+    assert _run_script(["--out-dir", str(tmp_path / "a"), "--n-basins", "5", "--gpus", "-1",
+                        "--check-only"]).returncode != 0
+    assert _run_script(["--out-dir", str(tmp_path / "b"), "--n-basins", "3", "--n-folds", "4", "--gpus", "-1",
+                        "--check-only"]).returncode != 0
+
+
+def test_results_script_uses_the_stored_number_of_folds(tmp_path):
+    """Ungauged smoke runs with 3 folds (the smoke default is 2): every basin must be scored, from its own fold."""
+    out = tmp_path / "ungauged3"
+    models = ["fssts_daily", "parallel_daily"]
+    done = _run_script(["--out-dir", str(out), "--n-folds", "3", "--n-basins", "3", "--gpus", "-1", "-1",
+                        "--experiments", "ungauged", "--models"] + models + ["--seeds", "111"])
+    assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
+    cmd = [sys.executable, str(REPO / "test" / "test_configs" / "hess_note_make_results.py"), "--smoke-test",
+           "--out-dir", str(out), "--experiments", "ungauged", "--models"] + models + ["--allow-missing-seeds"]
+    env = {"PYTHONPATH": str(REPO), "PATH": "/usr/bin:/bin"}
+    done = subprocess.run(cmd, cwd=REPO, env=env, capture_output=True, text=True, timeout=1800)
+    assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
+    text = (out / "results" / "RESULTS.md").read_text()
+    assert "## Ungauged daily (3 basins)" in text and "ungauged tests: 3 folds" in text
+    per_basin = pd.read_csv(out / "results" / "ungauged_daily" / "metrics_per_basin.csv", dtype={"basin": str})
+    folds = rx.read_folds(out)
+    assert set(per_basin["basin"]) == set(folds)
+    for _, row in per_basin.iterrows():
+        assert int(row["fold"]) == folds[row["basin"]]
