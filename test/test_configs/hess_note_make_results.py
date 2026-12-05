@@ -28,7 +28,7 @@ run and is named with --models). For each test and model:
      steps observed in one model's results but missing in another's.
 
 Figures (PNG, 400 dpi, two-column width 7.2 in):
-  fig_nse_cdf.png          CDF of the per-basin NSE, one panel per test, one line per model
+  fig_nse_cdf.png (.pdf)   CDF of the per-basin NSE, one panel per test, one line per model
   fig_nse_differences.png  per-basin NSE of the parallel model minus each other model, one panel per test (box:
                            quartiles and median; whiskers: 1.5 x interquartile range; points beyond not drawn)
   fig_cost_accuracy.png    median NSE (gauged tests) against training hours per run
@@ -306,44 +306,71 @@ def panel_grid(plt, n: int, width: float, height_per_row: float, **kwargs):
     return fig, flat[:n]
 
 
-def format_hours(hours: float) -> str:
+CDF_NAMES = {"fssts": "FSSTS-LSTM", "mts": "MTS-LSTM", "parallel": "Parallel persistent LSTM",
+             "homogeneous": "Homogeneous persistent LSTM"}
+CDF_ORDER = ["parallel", "mts", "fssts", "homogeneous"]
+
+
+def format_run_time(hours) -> str:
     if hours is None or not np.isfinite(hours):
-        return "time n/a"
+        return ""
     if hours * 60 < 1:
-        return "<1 min"
-    return f"{hours * 60:.0f} min" if hours < 1 else f"{hours:.1f} h"
+        return "<1 min/run"
+    return f"{hours * 60:.0f} min/run" if hours < 1 else f"{hours:.1f} h/run"
 
 
-def plot_cdfs(per_basin: pd.DataFrame, path: Path, hours: dict = None):
-    """NSE CDFs over basins, one panel per test that was run; the legend gives each model's median NSE and its
-    median training time per run (hours: {model: hours per run}). The x axis starts at -1; basins below are in each
-    curve's start."""
+def plot_cdfs(per_basin: pd.DataFrame, path: Path, hours: dict = None, xmin: float = 0.0):
+    """NSE CDFs over basins, one panel per test that was run: CDF (y) against NSE (x), one line per model, each
+    model's median as a dashed vertical line in its colour, reference lines at CDF = 0.5 and NSE = 0 and 0.5. The
+    legend gives each model's median NSE and its median training time per run (hours: {model: hours per run}). The
+    NSE axis starts at xmin; basins below it still count in the CDF and their number is noted in the panel."""
     plt = _pyplot()
     tests = tests_present(per_basin)
-    fig, axes = panel_grid(plt, len(tests), 7.2, 2.8, sharex=True, sharey=True)
-    for ax, (experiment, freq), letter in zip(axes, tests, "abcd"):
-        sub = per_basin[(per_basin["experiment"] == experiment) & (per_basin["resolution"] == freq)]
-        if len(tests) > 1:
-            ax.text(-0.02, 1.04, f"({letter})", transform=ax.transAxes, fontweight="bold", ha="right")
-        for model in RESOLUTIONS[freq]["models"]:
-            values = np.sort(sub.loc[sub["model"] == model, "NSE"].dropna().to_numpy())
-            if len(values) == 0:
-                continue
-            colour, ls = STYLE[family(model)]
-            time = f"; {format_hours((hours or {}).get(model))}" if hours is not None else ""
-            ax.step(values, np.arange(1, len(values) + 1) / len(values), where="post", color=colour, linestyle=ls,
-                    linewidth=1.3, label=f"{label(model)} ({np.median(values):.3f}{time})")
-        ax.set_title(f"{test_name(experiment, freq)} ({sub['basin'].nunique()} basins)", loc="left")
-        ax.set_xlim(-1.0, 1.0)
-        ax.set_ylim(0, 1)
-        ax.grid(alpha=0.25, linewidth=0.5)
-        ax.legend(loc="upper left", title="model (median NSE" + ("; training time per run)" if hours is not None
-                                                                 else ")"), title_fontsize=7)
-        ax.set_xlabel("NSE (test period)")
-        ax.set_ylabel("Cumulative share of basins")
-    fig.tight_layout()
-    fig.savefig(path, bbox_inches="tight")
-    plt.close(fig)
+    cols = 1 if len(tests) == 1 else 2
+    rows = (len(tests) + cols - 1) // cols
+    with plt.rc_context({"font.size": 12, "font.weight": "bold", "axes.labelweight": "bold",
+                         "axes.titleweight": "bold", "xtick.labelsize": 13, "ytick.labelsize": 13}):
+        fig, axes = plt.subplots(rows, cols, figsize=(8.5 * cols, 6 * rows), squeeze=False)
+        flat = list(axes.flat)
+        for ax in flat[len(tests):]:
+            ax.set_visible(False)
+        for ax, (experiment, freq), letter in zip(flat, tests, "abcd"):
+            sub = per_basin[(per_basin["experiment"] == experiment) & (per_basin["resolution"] == freq)]
+            models = sorted([m for m in RESOLUTIONS[freq]["models"] if (sub["model"] == m).any()],
+                            key=lambda m: CDF_ORDER.index(family(m)))
+            below = []
+            for model in models:
+                values = np.sort(sub.loc[sub["model"] == model, "NSE"].dropna().to_numpy())
+                if len(values) == 0:
+                    continue
+                colour = STYLE[family(model)][0]
+                median = float(np.median(values))
+                time = format_run_time((hours or {}).get(model))
+                ax.plot(values, np.arange(1, len(values) + 1) / len(values), color=colour, linewidth=2.5,
+                        label=f"{CDF_NAMES[family(model)]}: median = {median:.2f}" + (f" ({time})" if time else ""))
+                ax.axvline(median, color=colour, linestyle="--", linewidth=1.5)
+                if (values < xmin).any():
+                    below.append(f"{CDF_NAMES[family(model)]} {int((values < xmin).sum())}")
+            ax.axhline(0.5, color="black", linestyle="--", linewidth=1.5, label="CDF = 0.5")
+            ax.axvline(0.0, color="black", linestyle=":", linewidth=1.5, label="NSE = 0")
+            ax.axvline(0.5, color="black", linestyle=":", linewidth=1.5, label="NSE = 0.5")
+            ax.set_xlim(xmin, 1.0)
+            ax.set_ylim(0.0, 1.02)
+            ax.set_xlabel("NSE", fontsize=15)
+            ax.set_ylabel("CDF", fontsize=15)
+            ax.set_title(("" if len(tests) == 1 else f"({letter}) ")
+                         + f"NSE CDF \u2014 {test_name(experiment, freq)} test basins ({sub['basin'].nunique()})",
+                         fontsize=15)
+            ax.grid(alpha=0.3)
+            ax.legend(loc="upper left", fontsize=10.5, framealpha=0.9)
+            if below:
+                ax.text(0.99, 0.02, f"basins with NSE < {xmin:g} (not shown, counted in the CDF): "
+                        + ", ".join(below), transform=ax.transAxes, ha="right", va="bottom", fontsize=8.5,
+                        fontweight="normal", color="0.3", bbox={"facecolor": "white", "edgecolor": "none", "pad": 2})
+        fig.tight_layout()
+        fig.savefig(path, dpi=300)
+        fig.savefig(Path(path).with_suffix(".pdf"))
+        plt.close(fig)
 
 
 def plot_differences(per_basin: pd.DataFrame, path: Path):
@@ -472,6 +499,8 @@ def main(argv=None):
     parser.add_argument("--experiments", nargs="+", choices=rx.EXPERIMENTS, default=rx.EXPERIMENTS)
     parser.add_argument("--models", nargs="+", choices=rx.MODEL_ORDER, default=rx.DEFAULT_MODELS,
                         help=f"models to compare (default: {' '.join(rx.DEFAULT_MODELS)})")
+    parser.add_argument("--cdf-xmin", type=float, default=0.0,
+                        help="left end of the NSE axis of the CDF figure (default 0; e.g. -1 to show more basins)")
     parser.add_argument("--allow-missing-seeds", action="store_true",
                         help="use the complete runs of a model even if some seeds are missing")
     parser.add_argument("--hydrograph-basin", default=None, help="basin of the hydrograph figures (8-digit id)")
@@ -576,7 +605,7 @@ def main(argv=None):
         per_basin = pd.concat(all_basin, ignore_index=True)
         per_basin.to_csv(res_dir / "metrics_per_basin_all.csv", index=False, float_format="%.6g")
         hours = {row["model"]: row["hours_per_run"] for row in cost_rows}
-        plot_cdfs(per_basin, res_dir / "fig_nse_cdf.png", hours)
+        plot_cdfs(per_basin, res_dir / "fig_nse_cdf.png", hours, args.cdf_xmin)
         plot_differences(per_basin, res_dir / "fig_nse_differences.png")
         md += ["## Figures", "", "- `fig_nse_cdf.png`: NSE CDFs, one panel per test; the legend gives each model's "
                "median NSE and its median training time per run (over the seeds, from output.log; MTS-LSTM: one run "
