@@ -2,7 +2,9 @@
 """
 Make the tables, statistics and figures of the HESS technical note from the runs of hess_note_run_experiments.py.
 
-Four tests: gauged daily, gauged hourly, ungauged daily, ungauged hourly. For each test and model:
+Four tests: gauged daily, gauged hourly, ungauged daily, ungauged hourly. Models compared in each test (default):
+FSSTS-LSTM, MTS-LSTM and the parallel persistent-state LSTM (the homogeneous persistent-state LSTM is added when it was
+run and is named with --models). For each test and model:
 
   1. The test predictions of the 3 seeds (111, 222, 333) are averaged time step by time step (ensemble mean; a seed
      without a value at a time step is left out of that step's mean). In the ungauged tests each basin's predictions
@@ -16,8 +18,8 @@ Four tests: gauged daily, gauged hourly, ungauged daily, ungauged hourly. For ea
   4. Per test: the median over basins per model; the seed spread (median NSE of each single seed); a paired two-sided
      Wilcoxon signed-rank test of the parallel persistent-state LSTM against each other model on the per-basin values
      (for FHV, FLV and Peak-Timing the absolute value, for Alpha-NSE and Beta-KGE the distance to 1, so that smaller is
-     better), with Holm's correction over the three comparisons of each metric; the share of basins where the parallel
-     model is better.
+     better), with Holm's correction over the comparisons of each metric (two with the default models); the share of
+     basins where the parallel model is better.
   5. Training cost per model: optimizer updates per epoch (estimate of the run script), median seconds per epoch and
      median training hours per run, from the runs' output.log.
   6. Check: the observations read from every model's results must agree at every time step (all models read the same
@@ -440,6 +442,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out-dir", type=Path, default=Path("hess_note"), help="same --out-dir as the run script")
     parser.add_argument("--experiments", nargs="+", choices=rx.EXPERIMENTS, default=rx.EXPERIMENTS)
+    parser.add_argument("--models", nargs="+", choices=rx.MODEL_ORDER, default=rx.DEFAULT_MODELS,
+                        help=f"models to compare (default: {' '.join(rx.DEFAULT_MODELS)})")
     parser.add_argument("--allow-missing-seeds", action="store_true",
                         help="use the complete runs of a model even if some seeds or folds are missing")
     parser.add_argument("--hydrograph-basin", default=None, help="basin of the hydrograph figures (8-digit id)")
@@ -459,14 +463,14 @@ def main(argv=None):
     md += ["Values: metrics of the ensemble mean (the 3 seeds averaged time step by time step) per basin on the test "
            "period, median over the basins that every model of the test has. FHV and FLV in %, Peak-Timing in time "
            "steps (days or hours). Wilcoxon: parallel persistent-state LSTM against each other model, paired, "
-           "two-sided, Holm-corrected over the three comparisons of a metric; share_parallel_better = share of basins "
+           "two-sided, Holm-corrected over the comparisons of a metric; share_parallel_better = share of basins "
            "where the parallel model is better (NSE, KGE, r larger; |FHV|, |FLV|, |Peak-Timing|, |Alpha-NSE - 1|, "
            "|Beta-KGE - 1| smaller).", ""]
 
     all_basin, cost_rows, series_store = [], [], {}
     for experiment in args.experiments:
         runs = {}
-        for model in rx.MODEL_ORDER:
+        for model in [m for m in rx.MODEL_ORDER if m in args.models]:
             found, missing = find_runs(out_dir, experiment, model, setup)
             if missing and not args.allow_missing_seeds:
                 found = {}

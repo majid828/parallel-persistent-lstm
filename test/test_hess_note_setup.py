@@ -58,6 +58,14 @@ def test_every_config_loads_and_passes_the_persistent_checks(tmp_path):
     assert rx.check_configs(paths) == []
 
 
+def test_default_models_are_the_five_of_the_note():
+    assert rx.DEFAULT_MODELS == ["fssts_daily", "parallel_daily", "fssts_hourly", "parallel_hourly", "mts"]
+    runs = list(rx.all_runs(rx.EXPERIMENTS, rx.DEFAULT_MODELS))
+    assert sum(1 for r in runs if r[0] == "gauged") == 5 * 3
+    assert sum(1 for r in runs if r[0] == "ungauged") == 5 * 12 * 3
+    assert not any(r[2].startswith("homogeneous") for r in runs)
+
+
 def test_models_differ_only_in_their_own_settings():
     shared = ["hidden_size", "output_dropout", "initial_forget_bias", "optimizer", "loss", "clip_gradient_norm",
               "epochs", "learning_rate", "static_attributes", "dynamic_inputs", "target_variables",
@@ -101,13 +109,12 @@ def test_unroll_of_date_time_step_results():
 
 @pytest.fixture(scope="module")
 def smoke_runs(tmp_path_factory):
-    """Gauged smoke runs on the 4-basin test data: FSSTS-LSTM, MTS-LSTM and the parallel persistent-state LSTM, both
-    resolutions, with the 3 seeds."""
+    """Gauged smoke runs on the 4-basin test data with the default models (FSSTS-LSTM, MTS-LSTM and the parallel
+    persistent-state LSTM, both resolutions) and the 3 seeds."""
     out = tmp_path_factory.mktemp("hess_smoke")
     cmd = [sys.executable, str(REPO / "test" / "test_configs" / "hess_note_run_experiments.py"), "--smoke-test",
            "--data-dir", str(DATA_DIR), "--out-dir", str(out), "--gpus", "-1", "-1",
-           "--experiments", "gauged", "--models", "fssts_daily", "fssts_hourly", "mts", "parallel_daily",
-           "parallel_hourly"]
+           "--experiments", "gauged"]
     env = {"PYTHONPATH": str(REPO), "PATH": "/usr/bin:/bin"}
     done = subprocess.run(cmd, cwd=REPO, env=env, capture_output=True, text=True, timeout=1800)
     assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
@@ -147,12 +154,13 @@ def test_tiled_outputs_are_scored_on_every_hour(smoke_runs):
 
 def test_results_script_runs_on_the_smoke_runs(smoke_runs):
     cmd = [sys.executable, str(REPO / "test" / "test_configs" / "hess_note_make_results.py"), "--smoke-test",
-           "--out-dir", str(smoke_runs), "--experiments", "gauged", "--allow-missing-seeds"]
+           "--out-dir", str(smoke_runs), "--experiments", "gauged"]
     env = {"PYTHONPATH": str(REPO), "PATH": "/usr/bin:/bin"}
     done = subprocess.run(cmd, cwd=REPO, env=env, capture_output=True, text=True, timeout=1800)
     assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
     text = (smoke_runs / "results" / "RESULTS.md").read_text()
     assert "## Gauged hourly (4 basins)" in text and "## Gauged daily (4 basins)" in text
+    assert "not complete" not in text and "homogeneous" not in text.lower()
     per_basin = pd.read_csv(smoke_runs / "results" / "gauged_hourly" / "metrics_per_basin.csv", dtype={"basin": str})
     assert set(per_basin["model"]) == {"fssts_hourly", "mts", "parallel_hourly"}
     assert per_basin["n_steps"].min() > 0

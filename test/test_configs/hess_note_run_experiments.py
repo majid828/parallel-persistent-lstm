@@ -2,7 +2,7 @@
 """
 Train and test every run of the HESS technical note on parallel persistent-state LSTM training:
 
-    FSSTS-LSTM  vs  MTS-LSTM  vs  persistent-state LSTM (homogeneous)  vs  persistent-state LSTM (parallel)
+    FSSTS-LSTM  vs  MTS-LSTM  vs  parallel persistent-state LSTM
 
 at daily and at hourly resolution, in gauged and in ungauged basins -- four tests:
 
@@ -12,19 +12,20 @@ at daily and at hourly resolution, in gauged and in ungauged basins -- four test
                                       Kratzert et al., 2019, WRR)
 
 Every run is repeated with 3 random seeds (111, 222, 333); hess_note_make_results.py averages the predictions of the
-3 seeds time step by time step before computing any metric. Runs: 7 models x 3 seeds = 21 gauged runs and
-7 models x 12 folds x 3 seeds = 252 ungauged runs (MTS-LSTM gives the daily and the hourly predictions in one run).
+3 seeds time step by time step before computing any metric. Runs: 5 models x 3 seeds = 15 gauged runs and
+5 models x 12 folds x 3 seeds = 180 ungauged runs (MTS-LSTM gives the daily and the hourly predictions in one run).
 
-Models (one run each per seed and, for ungauged, per fold):
+Models run by default (one run each per seed and, for ungauged, per fold):
 
     fssts_daily          cudalstm, 365-d input, one prediction per window, random batches of 256
     fssts_hourly         cudalstm, 4320-h input (naive hourly LSTM of Gauch et al., 2021, HESS), 24 predictions per
                          window, one window per day
     mts                  mtslstm (Gauch et al., 2021): 365 daily + 336 hourly steps, daily and hourly outputs
-    homogeneous_daily    persistentlstm, homogeneous strategy, windows of 365 d, 8 consecutive windows of one basin
-    homogeneous_hourly   persistentlstm, homogeneous strategy, windows of 438 h
     parallel_daily       persistentlstm, parallel strategy, windows of 365 d, one window of each of 8 basins
     parallel_hourly      persistentlstm, parallel strategy, windows of 438 h
+
+Not run unless named with --models: homogeneous_daily and homogeneous_hourly (persistentlstm, homogeneous strategy,
+8 consecutive windows of one basin per batch).
 
 Data: the hourly CAMELS-US data set of Gauch et al. (2021): hourly NLDAS-2 forcing (11 variables) and USGS discharge
 (mm/h, UTC) in <data-dir>/hourly/usgs-streamflow-nldas_hourly.nc, plus the CAMELS attribute files. Daily data are the
@@ -50,7 +51,7 @@ Usage
       --out-dir ~/hess_note --gpus 0 1 --check-only            # write configs, check code, configs and data
   ... --experiments gauged                                     # only the gauged runs
   ... --experiments ungauged --folds 1 2 3 --seeds 111         # part of the ungauged runs
-  ... --models parallel_daily homogeneous_daily fssts_daily    # only some models
+  ... --models parallel_daily fssts_daily                      # only some models
   PYTHONPATH=$PWD python test/test_configs/hess_note_make_results.py --out-dir ~/hess_note   # afterwards
 
 The basins are every basin of the hourly NetCDF file (or of --basin-file, the first time) that has all 27 static
@@ -137,6 +138,8 @@ MODELS = {
 }
 BATCH_SIZE = 256              # FSSTS-LSTM and MTS-LSTM: samples per batch
 PERSISTENT_BATCH = 8          # homogeneous: consecutive windows of one basin; parallel: basins per batch
+# the five models of the note; the homogeneous runs are kept only for an optional comparison (--models)
+DEFAULT_MODELS = ["fssts_daily", "parallel_daily", "fssts_hourly", "parallel_hourly", "mts"]
 
 COMMON_SETTINGS = {
     "dataset": "hourly_camels_us",
@@ -702,7 +705,8 @@ def main(argv=None):
     parser.add_argument("--gpus", type=int, nargs="+", default=[0], help="GPU ids; -1 = CPU (default 0)")
     parser.add_argument("--runs-per-gpu", type=int, default=1, help="runs at the same time on each GPU (default 1)")
     parser.add_argument("--experiments", nargs="+", choices=EXPERIMENTS, default=EXPERIMENTS)
-    parser.add_argument("--models", nargs="+", choices=MODEL_ORDER, default=MODEL_ORDER)
+    parser.add_argument("--models", nargs="+", choices=MODEL_ORDER, default=DEFAULT_MODELS,
+                        help=f"default: {' '.join(DEFAULT_MODELS)}")
     parser.add_argument("--seeds", type=int, nargs="+", choices=SEEDS,
                         help="default: 111 222 333 (both experiments)")
     parser.add_argument("--folds", type=int, nargs="+", help="ungauged folds to run (default: all)")
@@ -721,7 +725,7 @@ def main(argv=None):
         sys.exit(f"--folds must be between 1 and {setup['n_folds']}.")
 
     print("=" * 100)
-    print("HESS technical note: FSSTS-LSTM, MTS-LSTM and persistent-state LSTMs (homogeneous, parallel)"
+    print("HESS technical note: FSSTS-LSTM, MTS-LSTM and the parallel persistent-state LSTM"
           + ("  [SMOKE TEST SETTINGS]" if args.smoke_test else ""))
     print("=" * 100)
     code = code_info()
