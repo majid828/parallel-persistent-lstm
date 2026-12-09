@@ -97,6 +97,8 @@ How the parallel strategy keeps the persistent state correct (`neuralhydrology/t
 
 Comparison at `seq_length: 365` (daily, the manuscript's Section 3.2 and 3.3 basins, 5 seeds): FSSTS-LSTM-365 vs persistent LSTM (homogeneous) vs persistent LSTM (parallel). Train and test with `python test/test_configs/parallel_persistent_run_seq365_comparison.py --data-dir <CAMELS-US> --out-dir <out> --gpus 0`, then make the tables and figures with `python test/test_configs/parallel_persistent_make_seq365_results.py --out-dir <out>`.
 
+All training basins in every batch, with short segments (HESS note, default 12 days or 12 hours): `test/test_configs/hess_note_seg12_all_basins.py` trains only the parallel model with `parallel_persistent_n_basins` = number of training basins, copies the basin lists of an earlier `hess_note_run_experiments.py` output folder into a new one, links that folder's FSSTS-LSTM and MTS-LSTM runs (unchanged), and compares them on the held-out basins. Train and test with `PYTHONPATH=$PWD python test/test_configs/hess_note_seg12_all_basins.py run --old-out-dir <earlier out> --out-dir <new out> --resolution daily --gpus 0`, then `... results --out-dir <new out> --resolution daily`. If the test period is not a whole number of segments, every model is scored on the same, shorter test window.
+
 Tests: `pytest -q test/test_parallel_persistent.py` (needs PyTorch, no data): sampler rules (one window per basin per batch, chronological order, every window exactly once, levels by date), per-basin outputs equal to one continuous run, row independence, per-row gap resets, non-finite states, configuration guards. Example configuration: `test/test_configs/parallel_persistentlstm_test.yml`.
 
 ## Relationship to NeuralHydrology
