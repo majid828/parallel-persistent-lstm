@@ -48,11 +48,14 @@ def test_diagnostics_change_nothing_in_training(tmp_path, strategy):
     assert (diag["state_age"] >= 1).all()
 
 
+@pytest.mark.parametrize("max_steps", [16384, 7])
 @pytest.mark.parametrize("strategy", ["homogeneous", "parallel"])
-def test_fresh_state_equals_cached_state_when_weights_do_not_change(tmp_path, strategy):
+def test_fresh_state_equals_cached_state_when_weights_do_not_change(tmp_path, strategy, max_steps, monkeypatch):
     """With learning rate 0 the weights never change, so the replayed (fresh) state must equal the cached state, the
     two losses must be equal and the gradients identical: this checks that the replay applies exactly the resets and
-    the history that training used."""
+    the history that training used, also when the replay is split into short calls (max_steps=7)."""
+    import neuralhydrology.training.statediagnostics as sd
+    monkeypatch.setattr(sd, "MAX_REPLAY_STEPS", max_steps)
     trainer = _train(_cfg(tmp_path, strategy, learning_rate={0: 0.0}, state_diagnostics_probes_per_epoch=6,
                           state_diagnostics_n_basins=3))
     diag = pd.read_csv(Path(trainer.cfg.run_dir) / "state_diagnostics.csv")

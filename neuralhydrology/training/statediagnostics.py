@@ -39,6 +39,7 @@ import torch
 LOGGER = logging.getLogger(__name__)
 
 State = Tuple[torch.Tensor, torch.Tensor]
+MAX_REPLAY_STEPS = 16384     # longest sequence given to the LSTM in one call when a history is replayed
 
 DIAGNOSTIC_COLUMNS = ["epoch", "update", "basin_idx", "unit", "units_in_epoch", "state_age", "lr", "param_drift",
                       "h_gap", "c_gap", "h_norm", "c_norm", "loss_cached", "loss_fresh", "grad_cos", "grad_rel_diff",
@@ -251,8 +252,19 @@ class StateProbe:
         return hidden
 
     def _run(self, units: List[Dict], hidden: Optional[State]) -> Optional[State]:
-        out = self.model(to_device(concat_inputs(units), self.device), hidden_state=hidden)
-        return out["hidden_state"]
+        """Run the units in order, in calls of at most MAX_REPLAY_STEPS time steps (cuDNN refuses very long sequences:
+        CUDNN_STATUS_NOT_SUPPORTED); the state is carried from call to call, so the result is the same."""
+        group, steps = [], 0
+        for unit in units:
+            n = n_steps(unit)
+            if group and steps + n > MAX_REPLAY_STEPS:
+                hidden = self.model(to_device(concat_inputs(group), self.device), hidden_state=hidden)["hidden_state"]
+                group, steps = [], 0
+            group.append(unit)
+            steps += n
+        if group:
+            hidden = self.model(to_device(concat_inputs(group), self.device), hidden_state=hidden)["hidden_state"]
+        return hidden
 
     def _diagnose(self, basin: int, k: int, unit: Dict, h0: State, loss_fn: Callable, update: int):
         t0 = time.perf_counter()
