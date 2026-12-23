@@ -191,6 +191,9 @@ def validate_persistent_config(cfg) -> None:
                              "'persistent_state: true' and set 'ablate_state_carry: true'.")
         if bool(getattr(cfg, "ablate_state_carry", False)):
             raise ValueError("'ablate_state_carry' only applies to runs with 'persistent_state: true'.")
+        for key in ("persistent_burn_in_windows", "state_diagnostics_probes_per_epoch"):
+            if int(getattr(cfg, key, 0) or 0) > 0:
+                raise ValueError(f"'{key}' only applies to runs with 'persistent_state: true'.")
         if bool(getattr(cfg, "parallel_persistent", False)):
             raise ValueError("'training_strategy: parallel' is a persistent-state strategy and needs "
                              "'persistent_state: true' and 'model: persistentlstm'.")
@@ -230,6 +233,17 @@ def validate_persistent_config(cfg) -> None:
             cfg.parallel_persistent_n_basins
         except (ValueError, TypeError) as err:
             errors.append(str(err))
+    try:
+        burn_in = int(getattr(cfg, "persistent_burn_in_windows", 0) or 0)
+        int(getattr(cfg, "state_diagnostics_probes_per_epoch", 0) or 0)
+        int(getattr(cfg, "state_diagnostics_n_basins", 8) or 8)
+    except (ValueError, TypeError) as err:
+        errors.append(str(err))
+        burn_in = 0
+    if burn_in > 0 and not bool(getattr(cfg, "parallel_persistent", False)):
+        errors.append("'persistent_burn_in_windows' is implemented for 'training_strategy: parallel' only.")
+    if burn_in > 0 and bool(getattr(cfg, "ablate_state_carry", False)):
+        errors.append("'persistent_burn_in_windows' has no effect with 'ablate_state_carry: true' (no state is carried).")
     try:
         gap_handling(cfg)
     except ValueError as err:

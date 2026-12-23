@@ -131,6 +131,9 @@ class BaseTrainer(object):
 
         # Will be created in initialize_training (homogeneous or parallel persistent sampler; both have set_epoch)
         self._basin_batch_sampler: Optional[Sampler] = None
+        # optional diagnostics of reused (cached) states, persistent-state runs only (training/statediagnostics.py)
+        self._state_probe = None
+        self._units_per_epoch: Dict[int, int] = {}
 
     # ------------------------------------------------------------------
     # Helpers for persistent LSTM reshaping and slicing
@@ -272,6 +275,8 @@ class BaseTrainer(object):
         """
         # Persistent across batches of the same basin within an epoch, random interleaving of basins.
         basin_to_batches = self._build_basin_chrono_batches(ds)
+        # units (flattened batches) of every basin in one epoch, for the optional state diagnostics
+        self._units_per_epoch = {int(b): len(batches) for b, batches in basin_to_batches.items()}
 
         self._basin_batch_sampler = BasinChronoInterleaveBatchSampler(
             basin_to_batches=basin_to_batches,
@@ -348,6 +353,16 @@ class BaseTrainer(object):
                 LOGGER.warning("".join(warn_msg))
                 self.cfg.validate_n_random_basins = self.cfg.number_of_basins
             self.validator = self._get_tester()
+
+        if (self.persistent_state and self.cfg.model.lower() == "persistentlstm"
+                and self.cfg.state_diagnostics_probes_per_epoch > 0):
+            from neuralhydrology.training.statediagnostics import StateProbe
+            self._state_probe = StateProbe(model=self.model, loss_obj=self.loss_obj,
+                                           units_per_epoch=self._units_per_epoch,
+                                           probes_per_epoch=self.cfg.state_diagnostics_probes_per_epoch,
+                                           n_basins=self.cfg.state_diagnostics_n_basins,
+                                           seed=self.cfg.seed if self.cfg.seed is not None else 0,
+                                           out_file=self.cfg.run_dir / "state_diagnostics.csv", device=self.device)
 
         if self.cfg.target_noise_std is not None:
             self.noise_sampler_y = torch.distributions.Normal(loc=0, scale=self.cfg.target_noise_std)
@@ -540,6 +555,9 @@ class BaseTrainer(object):
             step = self._persistent_time_step
             n_updates, n_no_target, n_gap_resets = 0, 0, 0
             n_gaps_bridged, n_period_resets, n_nonfinite, n_steps_skipped = 0, 0, 0, 0
+            state_probe = getattr(self, "_state_probe", None)
+            if state_probe is not None:
+                state_probe.start_epoch(epoch, self.optimizer.param_groups[0]["lr"])
 
             n_iter = min(self._max_updates_per_epoch, len(self.loader)) if self._max_updates_per_epoch is not None else None
             pbar = tqdm(self.loader, file=sys.stdout, disable=self._disable_pbar, total=n_iter)
@@ -643,6 +661,11 @@ class BaseTrainer(object):
                     else:
                         seg_data["x_s"] = data["x_s"][0:1, ...]
 
+                # optional diagnostics of the cached initial state (changes nothing in training)
+                if state_probe is not None:
+                    state_probe.homogeneous_batch(basin_id, seg_data, hidden, data, B_inferred, L_inferred,
+                                                        n_updates)
+
                 # Eq. (12): forward pass over the flattened stream, starting from (h0, c0). With
                 # persistent_gap_handling 'carry' the model skips steps with missing forcing (state unchanged, no
                 # prediction); their targets cannot be scored and are masked for the loss.
@@ -703,8 +726,13 @@ class BaseTrainer(object):
             else:
                 gap_text = (f"{n_gaps_bridged} states carried across data gaps, {n_steps_skipped} time steps with "
                             f"missing forcing skipped, {n_period_resets} state resets at training-period boundaries")
+            extra = ""
+            if state_probe is not None:
+                state_probe.end_epoch()
+                extra = f"; state diagnostics: {state_probe.seconds:.1f} s"
             LOGGER.info(f"Epoch {epoch}: {n_updates} optimizer updates; {n_no_target} batches without observed "
-                        f"targets (state propagated, no update); {gap_text}; {n_nonfinite} non-finite states dropped.")
+                        f"targets (state propagated, no update); {gap_text}; {n_nonfinite} non-finite states "
+                        f"dropped{extra}.")
             return
 
         # ============================================================

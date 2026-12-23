@@ -887,6 +887,37 @@ class Config(object):
         return self._cfg.get("ablate_state_carry", False)
 
     @property
+    def persistent_burn_in_windows(self) -> int:
+        """Parallel persistent strategy only: number of a basin's preceding windows that are run again with the current
+        weights (no gradient) to recompute a carried initial state before every update (burn-in, Kapturowski et al.,
+        2019). 0 (default): the cached state is used as it is. Training/statediagnostics.py, class BurnIn."""
+        return self._as_non_negative_int("persistent_burn_in_windows", 0)
+
+    @property
+    def state_diagnostics_probes_per_epoch(self) -> int:
+        """Persistent-state runs: windows (parallel) or batches (homogeneous) per probe basin and epoch at which the
+        cached initial state is compared with the state that the current weights give for the same history (0, the
+        default: no diagnostics). Writes <run_dir>/state_diagnostics.csv; changes nothing in training.
+        Training/statediagnostics.py, class StateProbe."""
+        return self._as_non_negative_int("state_diagnostics_probes_per_epoch", 0)
+
+    @property
+    def state_diagnostics_n_basins(self) -> int:
+        """Number of probe basins of the state diagnostics (default 8), drawn once per run from the seed."""
+        value = self._as_non_negative_int("state_diagnostics_n_basins", 8)
+        if value < 1:
+            raise ValueError("'state_diagnostics_n_basins' must be at least 1.")
+        return value
+
+    def _as_non_negative_int(self, key: str, default: int) -> int:
+        value = self._cfg.get(key, default)
+        if value is None:
+            return default
+        if isinstance(value, bool) or int(value) != value or int(value) < 0:
+            raise ValueError(f"'{key}' must be a non-negative integer (got {value}).")
+        return int(value)
+
+    @property
     def persistent_gap_handling(self) -> str:
         """What a persistent-state run does where dynamic inputs (forcing) are missing ('carry' or 'reset').
 
