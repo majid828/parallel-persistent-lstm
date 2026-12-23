@@ -16,8 +16,9 @@ writes one row to ``<run_dir>/state_diagnostics.csv``:
     loss of the unit from the cached and from the fresh state, cosine and relative difference of the two gradients.
 
 The probe runs the model in eval mode (no dropout, no random numbers drawn) and computes gradients with
-``torch.autograd.grad``, so it changes neither the parameters, nor the optimizer state, nor the random number stream:
-training follows the same path with and without diagnostics (up to non-deterministic GPU kernels).
+``torch.autograd.grad`` (with cuDNN switched off for that step, because cuDNN cannot backpropagate through an LSTM in
+eval mode), so it changes neither the parameters, nor the optimizer state, nor the random number stream: training
+follows the same path with and without diagnostics (up to non-deterministic GPU kernels).
 
 BurnIn (config key ``persistent_burn_in_windows`` = m > 0, parallel strategy only) replaces a row's cached initial state
 by a state recomputed with the current weights: the row's last m windows are run again, without gradient, from the
@@ -265,7 +266,9 @@ class StateProbe:
             params = [p for p in self.model.parameters() if p.requires_grad]
             losses, grads = [], []
             for start in (h0, fresh):
-                with torch.enable_grad():
+                # cuDNN cannot backpropagate through an LSTM in eval mode ("cudnn RNN backward can only be called in
+                # training mode"), and train mode would draw dropout masks: use PyTorch's own LSTM kernels here
+                with torch.enable_grad(), torch.backends.cudnn.flags(enabled=False):
                     preds = self.model(to_device(unit, self.device), hidden_state=(start[0].detach(),
                                                                                     start[1].detach()))
                     loss = loss_fn(preds)
