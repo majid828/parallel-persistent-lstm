@@ -476,7 +476,19 @@ def derived_updates(trained: Path, details: dict, cfg: dict, out_dir: Path, targ
         if not persistent:
             raise ValueError("warm-up evaluations apply to persistent models only")
         w = int(details["steps"])
-        up.update({"eval_warmup_steps": S.ceil_to(w, L), "eval_warmup_from_preceding_period": w > 0})
+        if bool(getattr(c, "ablate_state_carry", False)) or not details.get("segment"):
+            # no carried state: the chunking is what the model resets on, so the training segments are kept
+            up.update({"eval_warmup_steps": S.ceil_to(w, L), "eval_warmup_from_preceding_period": w > 0})
+        else:
+            # exactly w steps of warm-up: the stream is cut into shorter segments (a divisor of w); with a carried
+            # state this changes no prediction, only where scoring can start
+            seg = int(details["segment"])
+            if w % seg:
+                raise ValueError(f"warm-up segment {seg} does not divide the warm-up {w}")
+            per_year = 365 * S.STEPS_PER_DAY[res]
+            up.update({"seq_length": {freq: seg}, "predict_last_n": {freq: seg}, "seq_stride": seg,
+                       "batch_size": max(1, round(per_year / seg)), "eval_warmup_steps": w,
+                       "eval_warmup_from_preceding_period": w > 0})
     elif kind == "continuous":
         w = int(details["steps"])
         le = 4 if res == "daily" else 24

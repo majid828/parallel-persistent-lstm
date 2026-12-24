@@ -490,7 +490,8 @@ def eval_tags(cfg: dict, name: str, spec: Spec, res: str) -> List[Tuple[str, dic
             for k in t["context"].get(res, []):
                 tags.append((f"context{k}", {"kind": "context", "steps": int(k), "resolution": res}))
             for w in t["warmup"].get(res, []):
-                tags.append((f"warmup{w}", {"kind": "warmup", "steps": int(w), "resolution": res}))
+                tags.append((f"warmup{w}", {"kind": "warmup", "steps": int(w), "resolution": res,
+                                            "segment": warmup_segment(int(w), res, cfg)}))
         if spec.strategy != "mts":
             tags.append(("impulse", {"kind": "impulse", "resolution": res, **t["impulse"]}))
     elif name == "train_deploy":
@@ -501,13 +502,26 @@ def eval_tags(cfg: dict, name: str, spec: Spec, res: str) -> List[Tuple[str, dic
             if spec.persistent and mode == "windowed":
                 tags.append((f"context{window}", {"kind": "context", "steps": window, "resolution": res}))
             elif spec.persistent and mode == "continuous_cold":
-                tags.append(("warmup0", {"kind": "warmup", "steps": 0, "resolution": res}))
+                tags.append(("warmup0", {"kind": "warmup", "steps": 0, "resolution": res,
+                                         "segment": warmup_segment(0, res, cfg)}))
             elif spec.strategy == "fssts" and mode.startswith("continuous"):
                 w = warm if mode == "continuous_warm" else 0
                 tags.append((f"continuous{w}", {"kind": "continuous", "steps": w, "resolution": res}))
     elif name == "ordering_bias":
         tags.append(("trainperiod", {"kind": "trainperiod", "resolution": res}))
     return tags
+
+
+WARMUP_SEGMENT = {"daily": 30, "hourly": 720}
+
+
+def warmup_segment(steps: int, res: str, cfg: dict) -> int:
+    """Segment length of a warm-up evaluation: a divisor of the warm-up, so that the warm-up is exactly `steps` long
+    and scoring starts exactly at the period start. (Rounding the warm-up up to whole training segments would turn a
+    30-day warm-up of a model with 365-day segments into 365 days.) With a carried state the predictions do not depend
+    on how the stream is cut into segments, so a shorter segment changes nothing else."""
+    base = int(cfg["_cap"][res]["persistent"]) if cfg.get("_cap") else WARMUP_SEGMENT[res]
+    return math.gcd(int(steps), base) or base
 
 
 def windowed_steps(cfg: dict, res: str) -> int:

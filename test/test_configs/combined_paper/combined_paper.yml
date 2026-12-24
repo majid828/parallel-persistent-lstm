@@ -16,10 +16,12 @@
 #
 # Model names (used in every test below):
 #   fssts-d365        FSSTS-LSTM (NeuralHydrology cudalstm): 365-day input window, the last day scored, random batches
-#   fssts-h4320       FSSTS-LSTM hourly: 4320-h input window, its last 24 h scored, one window per day
+#   fssts-h4320       FSSTS-LSTM hourly: 4320-h input window, its last 24 h scored, one window per day (Gauch et
+#                     al. scored the last hour of one window per hour: same scored hours, 24 x fewer forward passes)
 #   mts               MTS-LSTM (Gauch et al., 2021): 365 daily + 336 hourly steps; daily and hourly output
 #   homog-d365x8      persistent LSTM, HOMOGENEOUS strategy: 8 consecutive 365-day segments of ONE basin per batch,
-#                     flattened into one stream (gradient depth 8 x 365 days; the EAAI manuscript's method)
+#                     flattened into one stream (gradient depth 8 x 365 days). This is the strategy of the EAAI
+#                     manuscript, not its settings: those were 2-day segments x 8 (daily), 24 h x 16 (hourly)
 #   par-d12-all       persistent LSTM, PARALLEL strategy: one 12-day segment of EVERY training basin per batch
 #   par-d12-32        ... one 12-day segment of 32 different basins per batch (gradient depth 12 days)
 # d = daily, h = hourly; the number after d/h is the segment (persistent) or the input window (FSSTS) in time steps.
@@ -40,7 +42,9 @@ data:
   basin_lists_from: null             # an earlier output folder (e.g. ~/hess_daily_ungauged): copy its basin lists
 
 # Gauch et al. (2021, HESS) benchmark split of the hourly CAMELS-US data: 10 test years instead of 2 (HESS note) or
-# 13 months (EAAI manuscript)
+# 13 months (EAAI manuscript). Persistent models predict whole segments only, so every model of a resolution is scored
+# on the test days that all of them predict: 1 Oct 2008 - 9 Aug 2018 (3600 days; segments of 90 and 180 days and of
+# 2160 h fit 40 or 20 times), the last 52 days are not scored.
 periods:
   train: [01/10/1990, 30/09/2003]
   validation: [01/10/2003, 30/09/2008]
@@ -49,7 +53,9 @@ periods:
 seeds: [111, 222, 333, 444, 555]
 
 # Identical for every model: inputs, attributes, target, size, loss, optimizer, schedule. Only the training method
-# differs (and, for MTS-LSTM, its two-branch architecture).
+# differs (and, for MTS-LSTM, its two-branch architecture). The loss is plain MSE for every model (the persistent
+# trainers do not support the basin-normalised NSE loss of Kratzert et al. 2019 and Gauch et al. 2021), so medians can
+# be somewhat below the published FSSTS-LSTM and MTS-LSTM values; the comparisons are like for like.
 model:
   dataset: hourly_camels_us
   forcings: [nldas_hourly]
@@ -68,7 +74,8 @@ model:
   loss: MSE
   optimizer: Adam
   clip_gradient_norm: 1
-  nan_handling_method: masked
+  nan_handling_method: masked  # no effect: not a NeuralHydrology method (those are masked_mean, input_replacing,
+                               # attention); kept as in the EAAI and HESS-note runs. Missing forcing: see gap handling
   epochs: 30
   learning_rate: {0: 1.0e-3, 12: 1.0e-4, 15: 7.0e-5}   # by epoch; scaled with the epochs when min_updates raises them
   min_updates: 3000            # a persistent model with fewer optimizer updates in 30 epochs trains for more epochs
@@ -80,7 +87,8 @@ model:
   metrics: [NSE, KGE]
 
 # Persistent evaluation: the state is warmed up on this many time steps before the evaluated period (rounded up to
-# whole segments), so every model is scored on the same days.
+# whole segments: 365-540 days, e.g. 372 d for 12-day and 540 d for 180-day segments), so every model is scored on
+# the same days. (memory_horizon's warm-up evaluations use exactly the stated warm-up.)
 resolutions:
   daily: {freq: 1D, warmup: 365}
   hourly: {freq: 1h, warmup: 8760}
@@ -91,7 +99,8 @@ main_models:
 
 # Each test: priority (1 = needed for the resubmission, 2 = strengthens it, 3 = optional), the reviewer comment it
 # answers, the models it trains and what is evaluated. A model used by several tests is trained once (with the union
-# of their seeds). 'seeds: 3' = the first 3 seeds of the list above.
+# of their seeds). 'seeds: 3' = the first 3 seeds of the list above. Each test is scored on its own seeds only, and
+# each paired comparison on the seeds both models have, so that seed ensembles of equal size are compared.
 tests:
   main:
     priority: 1
@@ -140,7 +149,8 @@ tests:
     basins: ungauged
     # persistent models run as window models: every prediction sees only the last K steps (FSSTS-like)
     context: {daily: [30, 90, 180, 365, 730], hourly: [168, 720, 2160, 4320, 8760]}
-    # persistent models with this much warm-up before the test start (0 = cold start at the test start)
+    # persistent models with exactly this much warm-up before the test start (0 = cold start at the test start); these
+    # evaluations cut the stream into shorter segments, which changes no prediction of a carried state
     warmup: {daily: [0, 30, 90, 365, 730, 1095], hourly: [0, 168, 720, 2160, 8760, 17520]}
     # precipitation of one water year multiplied by `factor`: how long does the change in simulated flow last?
     impulse: {factor: 0.5, water_year: 2009}

@@ -3,7 +3,8 @@
 Scoring (every test):
   * For a model, evaluation and resolution, the predictions of its seeds are averaged time step by time step (seed
     ensemble); metrics are computed per basin on that mean with NeuralHydrology's implementations. Single-seed NSE is
-    kept for the seed spread.
+    kept for the seed spread. Each test uses its own seeds only ('seeds: 3' = the first 3), and each paired comparison
+    the seeds both models have, so that ensembles of equal size are compared (more members score better by themselves).
   * Every model of a resolution is scored on the same window: the test period, ending at the last time step that every
     persistent model predicts (persistent models predict whole segments only). Each model is scored on the steps of
     that window where it has a prediction and an observation (results report the number of steps).
@@ -97,6 +98,9 @@ class Context:
             if spec.persistent and spec.resolution == res:
                 lengths.add(spec.length)
         lengths |= {4 if res == "daily" else 24}       # continuous evaluations of FSSTS models
+        for details in self.plan.evals.values():       # warm-up evaluations (cut into shorter segments)
+            if details.get("kind") == "warmup" and details.get("resolution") == res and details.get("segment"):
+                lengths.add(int(details["segment"]))
         for L in lengths:
             last = min(last, (n // L) * L)
         step = pd.Timedelta("1D") if res == "daily" else pd.Timedelta("1h")
@@ -178,15 +182,18 @@ def ensemble(ctx: Context, files: dict, res: str, keep_series: bool = False, win
     return out
 
 
-def model_metrics(ctx: Context, tag: str, spec: S.Spec, res: str, window=None, name_suffix=""):
-    """Per-basin metrics of the seed ensemble (and per-seed NSE), cached in results/cache."""
+def model_metrics(ctx: Context, tag: str, spec: S.Spec, res: str, window=None, name_suffix="", seeds=None):
+    """Per-basin metrics of the seed ensemble (and per-seed NSE), cached in results/cache. `seeds`: use only these
+    seeds (those of a test, or those two compared models both have)."""
     files = ctx.result_files(tag, spec)
+    if seeds is not None:
+        files = {s: f for s, f in files.items() if s in set(seeds)}
     if not files:
         return None
-    key = f"{tag}__{spec.safe}__{res}{name_suffix}"
+    seeds_used = sorted(files)
+    key = f"{tag}__{spec.safe}__{res}{name_suffix}__seeds{'-'.join(map(str, seeds_used))}"
     cache = ctx.res_dir / "cache" / f"{key}.csv"
     stamp = max(f.stat().st_mtime for f in files.values())
-    seeds_used = sorted(files)
     if cache.is_file() and cache.stat().st_mtime >= stamp:
         df = pd.read_csv(cache, dtype={"basin": str})
         if sorted(json.loads(df["seeds"].iloc[0])) == seeds_used:
@@ -302,6 +309,23 @@ def validation_curve(ctx: Context, spec: S.Spec) -> pd.DataFrame:
 # ======================================================================================================================
 # Tests
 # ======================================================================================================================
+def test_seeds(ctx: Context, test: str) -> list:
+    """The seeds a test asks for ('seeds: 3' = the first 3): every model of the test is scored on these only, so that
+    all its seed ensembles have the same number of members (an ensemble of more seeds scores better by itself)."""
+    return S.seeds_of(ctx.cfg, ctx.cfg["tests"].get(test) or {})
+
+
+def paired_tables(ctx: Context, tag: str, a: S.Spec, b: S.Spec, res: str, seeds=None):
+    """Metrics of two models on the seeds both have (of `seeds`), for a paired comparison of equal-sized ensembles."""
+    common = set(ctx.result_files(tag, a)) & set(ctx.result_files(tag, b))
+    if seeds is not None:
+        common &= set(seeds)
+    if not common:
+        return None, None
+    return (model_metrics(ctx, tag, a, res, seeds=sorted(common)),
+            model_metrics(ctx, tag, b, res, seeds=sorted(common)))
+
+
 def specs_of(ctx: Context, test: str, res: str):
     if test not in ctx.cfg["tests"]:
         return []
@@ -311,12 +335,14 @@ def specs_of(ctx: Context, test: str, res: str):
 def main_test(ctx: Context):
     rows, per_basin, stats, curves = [], [], [], []
     ref = ctx.cfg["statistics"]["reference"]
+    seeds = test_seeds(ctx, "main")
     for res in ("daily", "hourly"):
         specs = specs_of(ctx, "main", res)
+        by_id = {s.id: s for s in specs}
         for tag in ("gauged", "ungauged"):
             tables = {}
             for spec in specs:
-                df = model_metrics(ctx, tag, spec, res)
+                df = model_metrics(ctx, tag, spec, res, seeds=seeds)
                 if df is None or df.empty:
                     continue
                 tables[spec.id] = df
@@ -331,8 +357,11 @@ def main_test(ctx: Context):
                 comps = [(r, other) for other in tables if other != r]
                 ps = []
                 for a, b in comps:
+                    ta, tb = paired_tables(ctx, tag, by_id[a], by_id[b], res, seeds)
+                    if ta is None or tb is None or ta.empty or tb.empty:
+                        continue
                     for metric in ctx.metrics:
-                        out = paired(ctx, tables[a], tables[b], metric)
+                        out = paired(ctx, ta, tb, metric)
                         stats.append({"resolution": res, "test": tag, "model": a, "against": b, "metric": metric,
                                       **out})
                         ps.append(out.get("p", np.nan))
@@ -352,12 +381,13 @@ def main_test(ctx: Context):
 
 def depth_test(ctx: Context):
     rows, gains = [], []
+    seeds = test_seeds(ctx, "depth_and_carry")
     for res in ("daily", "hourly"):
         specs = specs_of(ctx, "depth_and_carry", res)
         for tag in ("ungauged", "gauged"):
             tables = {}
             for spec in specs:
-                df = model_metrics(ctx, tag, spec, res)
+                df = model_metrics(ctx, tag, spec, res, seeds=seeds)
                 if df is None or df.empty:
                     continue
                 tables[spec.id] = df
@@ -368,9 +398,11 @@ def depth_test(ctx: Context):
                 if spec.persistent and not spec.nocarry:
                     twin = S.Spec(spec.strategy, spec.resolution, spec.length, spec.batch, spec.n_basins, True)
                     if spec.id in tables and twin.id in tables:
-                        out = paired(ctx, tables[spec.id], tables[twin.id])
-                        m = tables[spec.id][["basin", "NSE"]].merge(tables[twin.id][["basin", "NSE"]], on="basin",
-                                                                   suffixes=("", "_nocarry"))
+                        ta, tb = paired_tables(ctx, tag, spec, twin, res, seeds)
+                        if ta is None or tb is None or ta.empty or tb.empty:
+                            continue
+                        out = paired(ctx, ta, tb)
+                        m = ta[["basin", "NSE"]].merge(tb[["basin", "NSE"]], on="basin", suffixes=("", "_nocarry"))
                         gains.append({"resolution": res, "test": tag, "model": spec.id, "strategy": spec.strategy,
                                       "depth_days": spec.depth_days(), **out,
                                       "per_basin": json.dumps(dict(zip(m["basin"], m["NSE"] - m["NSE_nocarry"])))})
@@ -396,7 +428,7 @@ def state_age_test(ctx: Context):
                     diag.append(d.assign(model=spec.id, seed=seed, resolution=res, family=spec.family,
                                          strategy=spec.strategy, n_basins=spec.n_basins or ctx.n_train,
                                          burn_in=spec.burn_in))
-            df = model_metrics(ctx, "ungauged", spec, res)
+            df = model_metrics(ctx, "ungauged", spec, res, seeds=S.seeds_of(ctx.cfg, t))
             if df is not None and not df.empty:
                 perf.append({"resolution": res, "model": spec.id, "strategy": spec.strategy,
                              "basins_per_batch": (spec.n_basins or ctx.n_train) if spec.strategy == "parallel" else 1,
@@ -419,20 +451,21 @@ def memory_test(ctx: Context):
     if not t:
         return {}
     rows, impulse_rows, impulse_curves = [], [], []
+    seeds = test_seeds(ctx, "memory_horizon")
     for res in ("daily", "hourly"):
         for spec in specs_of(ctx, "memory_horizon", res):
-            base = model_metrics(ctx, "ungauged", spec, res)
+            base = model_metrics(ctx, "ungauged", spec, res, seeds=seeds)
             if base is not None and not base.empty:
                 rows.append({"resolution": res, "model": spec.id, "kind": "native", "steps": np.inf,
                              **summarize(ctx, base)})
             if spec.persistent:
                 for k in t["context"].get(res, []):
-                    df = model_metrics(ctx, f"context{k}", spec, res)
+                    df = model_metrics(ctx, f"context{k}", spec, res, seeds=seeds)
                     if df is not None and not df.empty:
                         rows.append({"resolution": res, "model": spec.id, "kind": "context", "steps": int(k),
                                      **summarize(ctx, df)})
                 for w in t["warmup"].get(res, []):
-                    df = model_metrics(ctx, f"warmup{w}", spec, res)
+                    df = model_metrics(ctx, f"warmup{w}", spec, res, seeds=seeds)
                     if df is not None and not df.empty:
                         rows.append({"resolution": res, "model": spec.id, "kind": "warmup", "steps": int(w),
                                      **summarize(ctx, df)})
@@ -496,7 +529,7 @@ def train_deploy_test(ctx: Context):
                 else:
                     tag = {"windowed": "ungauged", "continuous_warm": f"continuous{warm}",
                            "continuous_cold": "continuous0"}[mode]
-                df = model_metrics(ctx, tag, spec, res)
+                df = model_metrics(ctx, tag, spec, res, seeds=test_seeds(ctx, "train_deploy"))
                 if df is not None and not df.empty:
                     native = (mode == "continuous_warm") if spec.persistent else (mode == "windowed")
                     rows.append({"resolution": res, "model": spec.id, "strategy": spec.strategy, "mode": mode,
@@ -529,7 +562,7 @@ def where_test(ctx: Context, main: dict, depth: dict):
     for res in ("daily", "hourly"):
         for model, ref in t["comparisons"].get(res, []):
             a, b = S.parse_model(model), S.parse_model(ref)
-            da, db = model_metrics(ctx, "ungauged", a, res), model_metrics(ctx, "ungauged", b, res)
+            da, db = paired_tables(ctx, "ungauged", a, b, res)
             if da is None or db is None or da.empty or db.empty:
                 continue
             m = da[["basin", "NSE"]].merge(db[["basin", "NSE"]], on="basin", suffixes=("", "_ref"))
@@ -546,7 +579,7 @@ def where_test(ctx: Context, main: dict, depth: dict):
                     corr.append({"resolution": res, "comparison": label, "attribute": k, "spearman_rho": rho,
                                  "p": p, "n": len(ok)})
         for spec in specs_of(ctx, "main", res):
-            df = model_metrics(ctx, "ungauged", spec, res)
+            df = model_metrics(ctx, "ungauged", spec, res, seeds=test_seeds(ctx, "main"))
             if df is None or df.empty:
                 continue
             for metric in t["signatures"]:
@@ -564,7 +597,8 @@ def ordering_test(ctx: Context):
     p = ctx.cfg["periods"]["train"]
     for res in ("daily", "hourly"):
         for spec in specs_of(ctx, "ordering_bias", res):
-            files = ctx.result_files("trainperiod", spec)
+            files = {s: f for s, f in ctx.result_files("trainperiod", spec).items()
+                     if s in set(test_seeds(ctx, "ordering_bias"))}
             if not files:
                 continue
             start, end = pd.Timestamp(S.date(p[0])), pd.Timestamp(S.date(p[1]))
