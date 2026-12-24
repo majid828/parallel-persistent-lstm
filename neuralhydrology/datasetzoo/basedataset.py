@@ -21,7 +21,7 @@ from neuralhydrology.datautils import utils
 from neuralhydrology.utils.config import Config
 from neuralhydrology.utils.errors import NoTrainDataError, NoEvaluationDataError
 from neuralhydrology.utils import samplingutils
-from neuralhydrology.utils.persistentutils import (frequency_time_step, merged_periods, period_index,
+from neuralhydrology.utils.persistentutils import (configured_periods, frequency_time_step, period_index,
                                                    select_window_ends, skips_missing_inputs, uses_persistent_state,
                                                    window_flags_skipping_missing_inputs)
 
@@ -674,8 +674,8 @@ class BaseDataset(Dataset):
                 step = frequency_time_step(freq)
                 if step is None:
                     step = np.timedelta64(dates[freq][1] - dates[freq][0], "ns")
-                periods = merged_periods(self.start_and_end_dates[basin]["start_dates"],
-                                         self.start_and_end_dates[basin]["end_dates"], step)
+                periods = configured_periods(self.start_and_end_dates[basin]["start_dates"],
+                                             self.start_and_end_dates[basin]["end_dates"], step)
                 flag = flag * window_flags_skipping_missing_inputs(step_valid, period_index(periods, dates[freq]),
                                                                    int(self.seq_len[0]))
 

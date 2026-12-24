@@ -22,9 +22,9 @@ from neuralhydrology.training.earlystopper import EarlyStopper
 from neuralhydrology.training.logger import Logger
 from neuralhydrology.utils.config import Config
 from neuralhydrology.utils.logging_utils import setup_logging
-from neuralhydrology.utils.persistentutils import (carry_decision, contiguous_batches, gap_handling,
-                                                   has_finite_targets, infer_time_step, mask_targets_at_missing_inputs,
-                                                   merged_periods, period_index, state_is_finite,
+from neuralhydrology.utils.persistentutils import (carry_decision, configured_periods, contiguous_batches,
+                                                   gap_handling, has_finite_targets, infer_time_step,
+                                                   mask_targets_at_missing_inputs, period_index, state_is_finite,
                                                    unflatten_predictions, validate_persistent_config)
 
 LOGGER = logging.getLogger(__name__)
@@ -233,7 +233,8 @@ class BaseTrainer(object):
             basin = idx_to_basin.get(basin_id)
             dates_of = getattr(ds, "start_and_end_dates", {}).get(basin)
             if dates_of is not None and step is not None:
-                self._basin_periods[basin_id] = merged_periods(dates_of["start_dates"], dates_of["end_dates"], step)
+                self._basin_periods[basin_id] = configured_periods(dates_of["start_dates"], dates_of["end_dates"],
+                                                                   step)
         return basin_to_items
 
     def _window_periods(self, basin_ids: np.ndarray, dates: np.ndarray) -> np.ndarray:

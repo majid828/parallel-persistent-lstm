@@ -60,6 +60,19 @@ def merged_periods(start_dates: List[Any], end_dates: List[Any],
     return [(s, e) for s, e in merged]
 
 
+def configured_periods(start_dates: List[Any], end_dates: List[Any],
+                       step: np.timedelta64) -> List[Tuple[np.datetime64, np.datetime64]]:
+    """merged_periods of a basin's configured period dates, each end date covering its whole day.
+
+    BaseDataset loads every period up to the last second of its end date (end_date + 1 day - 1 s), so for sub-daily
+    data the hours of the last day after 00:00 belong to the period. Without this, a window ending on the last day of
+    a training period would count as reaching outside the period and be left out ('carry' mode).
+    """
+    import pandas as pd
+    ends = [pd.Timestamp(e) + pd.Timedelta(days=1, seconds=-1) for e in end_dates]
+    return merged_periods(start_dates, ends, step)
+
+
 def period_index(periods: List[Tuple[np.datetime64, np.datetime64]], dates: np.ndarray) -> np.ndarray:
     """Index of the merged period that contains each date (-1 for dates outside every period)."""
     dates = np.asarray(dates, dtype="datetime64[ns]")
