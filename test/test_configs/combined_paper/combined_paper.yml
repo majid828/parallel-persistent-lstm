@@ -1,0 +1,243 @@
+# ======================================================================================================================
+# Every experiment of the combined paper, in one file:
+#
+#     Persistent-state training of LSTM rainfall-runoff models -- the homogeneous and the parallel strategy
+#
+# The runner (combined_paper.py, same folder) reads only this file. Change a list here and run again: finished runs are
+# kept, new ones are trained, and runs whose settings changed are trained again in a new folder.
+#
+#   cd <repository> && export PYTHONPATH=$PWD
+#   python test/test_configs/combined_paper/combined_paper.py plan    --out-dir ~/combined_paper              # what runs, cost
+#   python test/test_configs/combined_paper/combined_paper.py run     --out-dir ~/combined_paper --gpus 0 1   # train + evaluate
+#   python test/test_configs/combined_paper/combined_paper.py results --out-dir ~/combined_paper              # tables + figures
+#
+# Options of plan/run: --priority 1 (only tests of priority 1), --tests main depth_and_carry, --resolutions daily,
+# --check-only, --smoke-test (tiny version on the repository's 4-basin test data, CPU, to check the code).
+#
+# Model names (used in every test below):
+#   fssts-d365        FSSTS-LSTM (NeuralHydrology cudalstm): 365-day input window, the last day scored, random batches
+#   fssts-h4320       FSSTS-LSTM hourly: 4320-h input window, its last 24 h scored, one window per day (Gauch et
+#                     al. scored the last hour of one window per hour: same scored hours, 24 x fewer forward passes)
+#   mts               MTS-LSTM (Gauch et al., 2021): 365 daily + 336 hourly steps; daily and hourly output
+#   homog-d365x8      persistent LSTM, HOMOGENEOUS strategy: 8 consecutive 365-day segments of ONE basin per batch,
+#                     flattened into one stream (gradient depth 8 x 365 days). This is the strategy of the EAAI
+#                     manuscript, not its settings: those were 2-day segments x 8 (daily), 24 h x 16 (hourly)
+#   par-d12-all       persistent LSTM, PARALLEL strategy: one 12-day segment of EVERY training basin per batch
+#   par-d12-32        ... one 12-day segment of 32 different basins per batch (gradient depth 12 days)
+# d = daily, h = hourly; the number after d/h is the segment (persistent) or the input window (FSSTS) in time steps.
+# Options, appended with '+':
+#   +nocarry          ablate_state_carry: every segment starts from a zero state (training and evaluation)
+#   +burn1, +burn4    burn-in: the carried state is recomputed with the current weights over the basin's last 1 or 4
+#                     segments before every update (parallel only)
+#   +diag             state diagnostics (training/statediagnostics.py): measures the staleness of the carried states;
+#                     changes nothing in training, so it does not make a separate model
+# Brace lists expand: "par-d{12,30}-all" -> par-d12-all, par-d30-all (write such names in quotes: YAML reads a bare
+# '{' as the start of a mapping).
+# ======================================================================================================================
+
+data:
+  data_dir: /mnt/disk1/CAMELS_US     # CAMELS-US: camels_attributes_v2.0/ and hourly/usgs-streamflow-nldas_hourly.nc
+  basin_file: null                   # null: every basin of the hourly NetCDF file that has all static attributes
+  n_ungauged_basins: 103             # held out from training (ungauged test); the other basins train
+  basin_lists_from: null             # an earlier output folder (e.g. ~/hess_daily_ungauged): copy its basin lists
+
+# Gauch et al. (2021, HESS) benchmark split of the hourly CAMELS-US data: 10 test years instead of 2 (HESS note) or
+# 13 months (EAAI manuscript). Persistent models predict whole segments only, so every model of a resolution is scored
+# on the test days that all of them predict: 1 Oct 2008 - 9 Aug 2018 (3600 days; segments of 90 and 180 days and of
+# 2160 h fit 40 or 20 times), the last 52 days are not scored.
+periods:
+  train: [01/10/1990, 30/09/2003]
+  validation: [01/10/2003, 30/09/2008]
+  test: [01/10/2008, 30/09/2018]
+
+seeds: [111, 222, 333, 444, 555]
+
+# Identical for every model: inputs, attributes, target, size, loss, optimizer, schedule. Only the training method
+# differs (and, for MTS-LSTM, its two-branch architecture). The loss is plain MSE for every model (the persistent
+# trainers do not support the basin-normalised NSE loss of Kratzert et al. 2019 and Gauch et al. 2021), so medians can
+# be somewhat below the published FSSTS-LSTM and MTS-LSTM values; the comparisons are like for like.
+model:
+  dataset: hourly_camels_us
+  forcings: [nldas_hourly]
+  dynamic_inputs: [convective_fraction, longwave_radiation, potential_energy, potential_evaporation, pressure,
+                   shortwave_radiation, specific_humidity, temperature, total_precipitation, wind_u, wind_v]
+  target_variables: [qobs_mm_per_hour]
+  static_attributes: [p_mean, pet_mean, p_seasonality, frac_snow, aridity, high_prec_freq, high_prec_dur,
+                      low_prec_freq, low_prec_dur, elev_mean, slope_mean, area_gages2, frac_forest, lai_max, lai_diff,
+                      gvf_max, gvf_diff, soil_depth_pelletier, soil_depth_statsgo, soil_porosity, soil_conductivity,
+                      max_water_content, sand_frac, silt_frac, clay_frac, carbonate_rocks_frac, geol_permeability]
+  hidden_size: 256
+  output_dropout: 0.4
+  initial_forget_bias: 3
+  head: regression
+  output_activation: linear
+  loss: MSE
+  optimizer: Adam
+  clip_gradient_norm: 1
+  nan_handling_method: masked  # no effect: not a NeuralHydrology method (those are masked_mean, input_replacing,
+                               # attention); kept as in the EAAI and HESS-note runs. Missing forcing: see gap handling
+  epochs: 30
+  learning_rate: {0: 1.0e-3, 12: 1.0e-4, 15: 7.0e-5}   # by epoch; scaled with the epochs when min_updates raises them
+  min_updates: 3000            # a persistent model with fewer optimizer updates in 30 epochs trains for more epochs
+  fssts_batch_size: 256        # samples per batch of FSSTS-LSTM and MTS-LSTM
+  persistent_gap_handling: carry
+  validate_every: 3            # validation (50 random training basins, validation period) gives time-to-accuracy
+  validate_n_random_basins: 50
+  num_workers: 8
+  metrics: [NSE, KGE]
+
+# Persistent evaluation: the state is warmed up on this many time steps before the evaluated period (rounded up to
+# whole segments: 365-540 days, e.g. 372 d for 12-day and 540 d for 180-day segments), so every model is scored on
+# the same days. (memory_horizon's warm-up evaluations use exactly the stated warm-up.)
+resolutions:
+  daily: {freq: 1D, warmup: 365}
+  hourly: {freq: 1h, warmup: 8760}
+
+main_models:
+  daily: [fssts-d365, mts, homog-d365x8, par-d12-all]
+  hourly: [fssts-h4320, mts, homog-h438x8, par-h288-all]
+
+# Each test: priority (1 = needed for the resubmission, 2 = strengthens it, 3 = optional), the reviewer comment it
+# answers, the models it trains and what is evaluated. A model used by several tests is trained once (with the union
+# of their seeds). 'seeds: 3' = the first 3 seeds of the list above. Each test is scored on its own seeds only, and
+# each paired comparison on the seeds both models have, so that seed ensembles of equal size are compared.
+tests:
+  main:
+    priority: 1
+    answers: "Comments 2, 3: both strategies against FSSTS-LSTM and MTS-LSTM, same data and settings"
+    models: main_models
+    evaluate: [gauged, ungauged]
+
+  depth_and_carry:
+    priority: 1
+    answers: "Comments 2, 4: carrying the state vs not, at every gradient depth (truncation length)"
+    seeds: 3
+    models:
+      daily:
+        - "par-d{12,30,90,180,365}-all"            # parallel, every basin per batch: gradient depth = segment
+        - "par-d{12,30,90,180,365}-all+nocarry"    # the same without carrying the state
+        - "fssts-d{30,90,180,365,730}"             # FSSTS-LSTM: gradient depth = input window
+        - "homog-d{12,365}x8"                      # homogeneous: gradient depth = 8 segments
+        - "homog-d{12,365}x8+nocarry"
+      hourly:
+        - "par-h{24,96,288,2160}-all"
+        - "par-h{24,96,288,2160}-all+nocarry"
+        - "fssts-h{168,720,2160,4320}"
+        - homog-h438x8
+    evaluate: [gauged, ungauged]
+
+  state_age:
+    priority: 1
+    answers: "Comment 5: how stale reused states are, and whether it matters (homogeneous vs parallel, burn-in)"
+    seeds: 3
+    diagnostics: {probes_per_epoch: 20, n_basins: 8}
+    models:
+      daily:
+        - homog-d12x8+diag                         # homogeneous: state age ~ number of basins
+        - homog-d365x8+diag
+        - "par-d12-{8,32,128,all}+diag"            # parallel: state age ~ basins / basins per batch
+        - "par-d12-8+burn{1,4}+diag"               # burn-in at the stalest parallel setting
+      hourly:
+        - homog-h438x8+diag
+        - par-h288-all+diag
+    evaluate: [gauged, ungauged]
+
+  memory_horizon:
+    priority: 2
+    answers: "Comment 4: how much past information the models use (evaluation only, no training)"
+    models: {daily: [par-d12-all, homog-d365x8, fssts-d365], hourly: [par-h288-all, fssts-h4320]}
+    basins: ungauged
+    # persistent models run as window models: every prediction sees only the last K steps (FSSTS-like)
+    context: {daily: [30, 90, 180, 365, 730], hourly: [168, 720, 2160, 4320, 8760]}
+    # persistent models with exactly this much warm-up before the test start (0 = cold start at the test start); these
+    # evaluations cut the stream into shorter segments, which changes no prediction of a carried state
+    warmup: {daily: [0, 30, 90, 365, 730, 1095], hourly: [0, 168, 720, 2160, 8760, 17520]}
+    # precipitation of one water year multiplied by `factor`: how long does the change in simulated flow last?
+    impulse: {factor: 0.5, water_year: 2009}
+
+  train_deploy:
+    priority: 1
+    answers: "Comment 3 (practical value): NextGen runs the LSTM state forward; models trained with windows are not"
+    models: {daily: [fssts-d365, homog-d365x8, par-d12-all], hourly: [fssts-h4320, par-h288-all]}
+    basins: ungauged
+    # windowed: every prediction from a fresh 365-day (hourly: 4320-h) window; continuous: one state run forward over
+    # the whole period, warmed up for 365 days (hourly 8760 h) or started cold at the test start
+    modes: [windowed, continuous_warm, continuous_cold]
+
+  cost:
+    priority: 1
+    answers: "Comment 3: training time, GPU memory, time to accuracy, scaling with basins and resolution"
+    # time and peak GPU memory of single training updates on random data (no data needed), incl. 15-min input
+    microbenchmark:
+      repeats: 20
+      cases:
+        - {name: "FSSTS daily, 365 d", strategy: fssts, resolution: daily, batch: 256, steps: 365}
+        - {name: "FSSTS hourly, 4320 h", strategy: fssts, resolution: hourly, batch: 256, steps: 4320}
+        - {name: "FSSTS hourly, 8760 h", strategy: fssts, resolution: hourly, batch: 256, steps: 8760}
+        - {name: "FSSTS 15-min, 1 year", strategy: fssts, resolution: 15min, batch: 256, steps: 35040}
+        - {name: "Homogeneous daily, 365 d x 8", strategy: homogeneous, resolution: daily, batch: 1, steps: 2920}
+        - {name: "Homogeneous hourly, 438 h x 8", strategy: homogeneous, resolution: hourly, batch: 1, steps: 3504}
+        - {name: "Homogeneous 15-min, 1152 x 8", strategy: homogeneous, resolution: 15min, batch: 1, steps: 9216}
+        - {name: "Parallel daily, 12 d, all basins", strategy: parallel, resolution: daily, batch: all, steps: 12}
+        - {name: "Parallel hourly, 288 h, all basins", strategy: parallel, resolution: hourly, batch: all, steps: 288}
+        - {name: "Parallel 15-min, 1152 (12 d), all basins", strategy: parallel, resolution: 15min, batch: all,
+           steps: 1152}
+    # wall-clock time per update and per epoch with real data for growing numbers of training basins
+    scaling:
+      basins: [16, 64, 128, all]
+      models: [fssts-d365, homog-d12x8, homog-d365x8, par-d12-all, par-d12-8]
+      updates: 200               # updates timed per run (time per epoch = time per update x updates per epoch)
+
+  where_it_helps:
+    priority: 2
+    answers: "Comment 4: in which basins and flow regimes carrying the state helps (analysis of the runs above)"
+    attributes: [baseflow_index, frac_snow, aridity, p_seasonality, high_prec_freq, area_gages2]
+    comparisons:     # [model, reference]
+      daily: [[par-d12-all, fssts-d365], [par-d12-all, par-d12-all+nocarry], [par-d12-all, homog-d365x8]]
+      hourly: [[par-h288-all, fssts-h4320], [par-h288-all, par-h288-all+nocarry], [par-h288-all, mts]]
+    signatures: [FHV, FLV, Peak-Timing, Alpha-NSE, Beta-KGE]
+
+  ordering_bias:
+    priority: 3
+    answers: "Persistent training runs forward in time within an epoch: are the last training years fitted best?"
+    models: {daily: [fssts-d365, homog-d365x8, par-d12-all]}
+    basins: gauged             # evaluated on the training period, per water year
+
+  synthetic_memory:
+    priority: 2
+    answers: "Comment 4: basins with a KNOWN groundwater memory; do the models recover it, and does the state store it?"
+    residence_times: [30, 90, 365, 900, 1800]   # days, of the slow groundwater store
+    basins_per_group: 16
+    models: [fssts-d365, par-d30-all, par-d30-all+nocarry]
+    seeds: 3
+    hidden_size: 32
+    epochs: 20
+    device: cpu                # cpu or gpu (the runs are small)
+
+  missing_forcing:
+    priority: 3
+    answers: "Robustness to gaps in the forcing (carry vs reset); runs test_configs/persistent_gap_experiment.py"
+    seeds: [1, 2, 3]
+
+statistics:
+  reference: {daily: par-d12-all, hourly: par-h288-all}   # the model every other model is tested against
+  n_bootstrap: 2000          # basins resampled for the 95 % interval of median differences
+  confidence: 0.95
+  metrics: [NSE, KGE, Pearson-r, Alpha-NSE, Beta-KGE, FHV, FLV, Peak-Timing]
+
+# Basin groups of the EAAI manuscript, reported separately wherever they are among the training or held-out basins
+basin_groups:
+  nonstationary: ["02096846", "04063700", "09065500", "04057510", "09066200", "08014500", "12082500", "12013500",
+                  "12189500", "14185000", "12035000", "13331500"]
+  snow_pnw: ["12040500", "12054000", "12056500", "12073500", "12082500", "14138900", "14141500", "14154500"]
+  washington: ["12010000", "12020000", "12025700", "12035000", "12040500", "12048000", "12054000", "12056500",
+               "12082500", "12092000"]
+
+figures:
+  formats: [png, pdf]
+  dpi: 400
+  width: 7.2                 # inches (two-column journal width)
+
+# Rough training-time model for 'plan' (minutes): fixed + epochs x (samples x a + updates x b + update steps x c),
+# with a, b, c per million. Calibrated loosely on the HESS-note runs on the same server; replace with your own timings.
+cost_model: {fixed_minutes: 3.0, per_million_samples: 0.4, per_thousand_updates: 0.08, per_million_update_steps: 0.04}

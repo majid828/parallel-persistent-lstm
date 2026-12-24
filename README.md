@@ -103,6 +103,32 @@ Length sweep with a state-carry ablation (HESS note, ungauged test): `test/test_
 
 Tests: `pytest -q test/test_parallel_persistent.py` (needs PyTorch, no data): sampler rules (one window per basin per batch, chronological order, every window exactly once, levels by date), per-basin outputs equal to one continuous run, row independence, per-row gap resets, non-finite states, configuration guards. Example configuration: `test/test_configs/parallel_persistentlstm_test.yml`.
 
+### Stale states: diagnostics and burn-in
+
+A cached state is produced by the forward pass of one optimizer update and reused, as the initial state of the basin's next unit, in a later update, when the weights have changed. The *state age* is the number of updates in between: about the number of basins for the homogeneous strategy, about basins / basins per batch for the parallel strategy (1 with every basin in every batch). `neuralhydrology/training/statediagnostics.py` adds two options (both strategies unless noted; default off, no effect on other runs):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `state_diagnostics_probes_per_epoch` | `0` | For `state_diagnostics_n_basins` probe basins, this many times per epoch: run the current weights over the basin's earlier windows of the epoch (with the same resets) and compare the resulting *fresh* state with the cached one: state age, parameter drift, relative gap of h and c, loss and gradient (cosine) from either state. Writes `<run_dir>/state_diagnostics.csv`. Uses eval mode and `torch.autograd.grad`, so training is unchanged (tested bit for bit). |
+| `state_diagnostics_n_basins` | `8` | Number of probe basins (drawn once from the seed). |
+| `persistent_burn_in_windows` | `0` | Parallel strategy: before every update, recompute each carried state by running the current weights, without gradient, over the basin's last m windows from the state the oldest of them started from (burn-in, Kapturowski et al., 2019). |
+
+Tests: `pytest -q test/test_state_diagnostics.py`.
+
+### Combined paper: every experiment from one file
+
+`test/test_configs/combined_paper/combined_paper.yml` defines every experiment of the combined paper (homogeneous and parallel strategy, the reviewer's comments 2-5 of the EAAI submission and further tests): models are written as short names (`fssts-d365`, `mts`, `homog-d365x8`, `par-d12-all`, `par-d12-32+nocarry`, `par-d12-8+burn4`), each test lists the models it trains and the evaluations it needs, and a model used by several tests is trained once.
+
+```bash
+export PYTHONPATH=$PWD
+python test/test_configs/combined_paper/combined_paper.py plan    --out-dir ~/combined_paper              # runs, epochs, rough GPU hours
+python test/test_configs/combined_paper/combined_paper.py run     --out-dir ~/combined_paper --gpus 0 1 --check-only
+python test/test_configs/combined_paper/combined_paper.py run     --out-dir ~/combined_paper --gpus 0 1   # train + evaluate
+python test/test_configs/combined_paper/combined_paper.py results --out-dir ~/combined_paper              # RESULTS.md, tables, figures
+```
+
+`--priority 1` runs only the tests needed for the resubmission, `--tests main state_age` or `--resolutions daily` select further; `--smoke-test` checks the whole chain on the repository's 4-basin test data on the CPU (its numbers mean nothing). Running `run` again continues where it stopped. Tests (in the YAML file, each with the comment it answers): `main` (both strategies vs FSSTS-LSTM and MTS-LSTM, gauged and ungauged, daily and hourly), `depth_and_carry` (carry vs no carry at every gradient depth), `state_age` (state diagnostics, basins per batch, burn-in), `memory_horizon` (persistent models run as window models of length K, warm-up length, response to one year of changed precipitation), `train_deploy` (window models run as a continuous state, as in NextGen, and the reverse), `cost` (microbenchmark incl. 15-min input, scaling with basins, time to accuracy), `where_it_helps`, `ordering_bias`, `synthetic_memory` (synthetic basins with known groundwater residence times and linear probes of the cell state), `missing_forcing`. Checks: `pytest -q test/test_combined_paper_setup.py`.
+
 ## Relationship to NeuralHydrology
 
 This repository is a derivative of the original NeuralHydrology package. The original NeuralHydrology code was used as the base hydrological deep-learning framework, and this repository extends it by adding a Persistent LSTM model and modifying the training and dataset workflow to support persistent hidden-state handling across sequential hydrological batches.

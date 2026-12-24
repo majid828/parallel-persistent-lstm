@@ -11,6 +11,7 @@ from tqdm import tqdm
 from neuralhydrology.datasetzoo.basedataset import BaseDataset
 from neuralhydrology.training.basetrainer import BaseTrainer
 from neuralhydrology.training.parallel_sampler import ParallelBasinBatchSampler
+from neuralhydrology.training.statediagnostics import BurnIn
 from neuralhydrology.utils.config import Config
 from neuralhydrology.utils.persistentutils import carry_decision, has_finite_targets, mask_targets_at_missing_inputs
 
@@ -52,6 +53,7 @@ class ParallelPersistentTrainer(BaseTrainer):
                 LOGGER.warning(f"Config key '{key}' has no effect and is ignored: the parallel strategy always samples "
                                f"by time level and always keeps one state per basin.")
         self._n_state_slots = 0
+        self._burn_in: Optional[BurnIn] = None
 
     # ------------------------------------------------------------------
     # Loader
@@ -59,6 +61,8 @@ class ParallelPersistentTrainer(BaseTrainer):
     def _build_persistent_loader(self, ds: BaseDataset) -> DataLoader:
         basin_to_items = self._collect_basin_windows(ds)
         self._n_state_slots = max(basin_to_items) + 1
+        # units (windows) of every basin in one epoch, for the optional state diagnostics
+        self._units_per_epoch = {int(b): len(items) for b, items in basin_to_items.items()}
         self._basin_batch_sampler = ParallelBasinBatchSampler(
             basin_to_items=basin_to_items,
             n_basins_per_batch=self.cfg.parallel_persistent_n_basins,
@@ -102,6 +106,7 @@ class ParallelPersistentTrainer(BaseTrainer):
                                        self._state_end[basin_ids], self._state_period[basin_ids],
                                        np.asarray(first_dates, dtype="datetime64[ns]"), np.asarray(periods),
                                        self._persistent_time_step)
+        self._last_carry = np.asarray(carry, dtype=bool) & (not ablate)
         if ablate or not carry.any():
             return None, counts
         index = torch.as_tensor(basin_ids, dtype=torch.long, device=self._h_cache.device)
@@ -151,6 +156,14 @@ class ParallelPersistentTrainer(BaseTrainer):
 
         self._reset_state_cache()
         ablate_state_carry = bool(getattr(self.cfg, "ablate_state_carry", False))
+        burn_in = getattr(self, "_burn_in", None)
+        if burn_in is None and int(getattr(self.cfg, "persistent_burn_in_windows", 0) or 0) > 0:
+            burn_in = self._burn_in = BurnIn(self.cfg.persistent_burn_in_windows)
+        if burn_in is not None:
+            burn_in.start_epoch()
+        state_probe = getattr(self, "_state_probe", None)
+        if state_probe is not None:
+            state_probe.start_epoch(epoch, self.optimizer.param_groups[0]["lr"])
         n_updates, n_no_target, n_gap_resets, n_nonfinite_resets = 0, 0, 0, 0
         n_gaps_bridged, n_period_resets, n_steps_skipped = 0, 0, 0
 
@@ -190,6 +203,17 @@ class ParallelPersistentTrainer(BaseTrainer):
             n_gap_resets += counts["gap_resets"]
             n_gaps_bridged += counts["gaps_bridged"]
             n_period_resets += counts["period_resets"]
+
+            carried = getattr(self, "_last_carry", np.zeros(len(basin_ids), dtype=bool))
+            if hidden is None:
+                carried = np.zeros(len(basin_ids), dtype=bool)
+            # optional burn-in: recompute the carried rows' initial states with the current weights
+            if burn_in is not None:
+                hidden = burn_in.apply(self.model, basin_ids, hidden, carried)
+                burn_in.record(basin_ids, data, hidden, carried)
+            # optional diagnostics of the cached initial states (changes nothing in training)
+            if state_probe is not None:
+                state_probe.parallel_batch(basin_ids, data, hidden, carried, n_updates)
 
             # (2) forward pass over [B, L] -- no flattening, rows are independent basins. In 'carry' mode, steps with
             # missing forcing are skipped by the model (row state unchanged, no prediction) and not scored.
@@ -235,5 +259,12 @@ class ParallelPersistentTrainer(BaseTrainer):
         else:
             gap_text = (f"{n_gaps_bridged} states carried across data gaps, {n_steps_skipped} time steps with missing "
                         f"forcing skipped, {n_period_resets} state resets at training-period boundaries")
+        extra = ""
+        if burn_in is not None:
+            extra += f"; burn-in of {burn_in.n_windows} window(s): {burn_in.seconds:.1f} s"
+        if state_probe is not None:
+            state_probe.end_epoch()
+            extra += f"; state diagnostics: {state_probe.seconds:.1f} s"
         LOGGER.info(f"Epoch {epoch}: {n_updates} optimizer updates; {n_no_target} batches without observed targets "
-                    f"(states propagated, no update); {gap_text}; {n_nonfinite_resets} non-finite states dropped.")
+                    f"(states propagated, no update); {gap_text}; {n_nonfinite_resets} non-finite states "
+                    f"dropped{extra}.")

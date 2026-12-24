@@ -24,9 +24,9 @@ from neuralhydrology.training.basetrainer import BaseTrainer
 from neuralhydrology.training.parallel_sampler import ParallelBasinBatchSampler
 from neuralhydrology.training.parallelpersistenttrainer import ParallelPersistentTrainer
 from neuralhydrology.utils.config import Config
-from neuralhydrology.utils.persistentutils import (carry_decision, input_steps_valid, mask_targets_at_missing_inputs,
-                                                   merged_periods, period_index, validate_persistent_config,
-                                                   window_flags_skipping_missing_inputs)
+from neuralhydrology.utils.persistentutils import (carry_decision, configured_periods, input_steps_valid,
+                                                   mask_targets_at_missing_inputs, merged_periods, period_index,
+                                                   validate_persistent_config, window_flags_skipping_missing_inputs)
 
 CFG_FILE = Path(__file__).parent / "test_configs" / "persistent_lstm_for_long_memory_basins.test.yml"
 DAY = np.timedelta64(1, "D")
@@ -278,6 +278,25 @@ def test_merged_periods_and_index():
     idx = period_index(periods, np.array(["1999-12-31", "2000-01-15", "2000-03-01", "2000-06-30"],
                                          dtype="datetime64[ns]"))
     assert idx.tolist() == [-1, 0, -1, 1]
+
+
+def test_configured_periods_cover_the_whole_last_day_of_hourly_data():
+    """BaseDataset loads a period up to 23:59:59 of its end date, so the hours of the last day belong to the period:
+    with complete hourly data, 'carry' keeps the same training windows as 'reset' (and v2), also the window that ends
+    on the last day."""
+    hour = np.timedelta64(1, "h").astype("timedelta64[ns]")
+    periods = configured_periods(["2000-11-01"], ["2000-11-05"], hour)
+    dates = np.arange(np.datetime64("2000-11-01T00", "ns"), np.datetime64("2000-11-06T00", "ns"), hour)
+    assert period_index(periods, np.array(["2000-11-05T00", "2000-11-05T23", "2000-11-06T00"],
+                                          dtype="datetime64[ns]")).tolist() == [0, 0, -1]
+    flags = window_flags_skipping_missing_inputs(np.ones(len(dates), bool), period_index(periods, dates), 24)
+    assert flags[-1] and np.flatnonzero(flags[23::24]).size == 5      # all five daily windows, the last one too
+    # touching periods (the next starts the day after the previous ends) form one continuous period, hourly or daily
+    assert len(configured_periods(["2000-01-01", "2000-02-01"], ["2000-01-31", "2000-02-29"], hour)) == 1
+    assert len(configured_periods(["2000-01-01", "2000-02-01"], ["2000-01-31", "2000-02-29"], NS_DAY)) == 1
+    # daily data: unchanged (the last day is one step at 00:00)
+    daily = configured_periods(["2000-01-01"], ["2000-01-31"], NS_DAY)
+    assert period_index(daily, np.array(["2000-01-31", "2000-02-01"], dtype="datetime64[ns]")).tolist() == [0, -1]
 
 
 def _carry(mode, has, end, end_period, start, start_period):
