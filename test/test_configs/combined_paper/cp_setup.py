@@ -62,6 +62,8 @@ def apply_smoke(cfg: dict) -> dict:
     s = SMOKE
     cfg["data"].update({"data_dir": s["data_dir"], "basin_file": None, "n_ungauged_basins": s["n_ungauged_basins"],
                         "basin_lists_from": None})
+    if cfg["data"].get("n_basins"):
+        cfg["data"]["n_basins"] = 4              # the test data: 4 basins (exercises the stratified selection)
     cfg["periods"] = copy.deepcopy(s["periods"])
     cfg["seeds"] = list(s["seeds"])
     m = cfg["model"]
@@ -415,16 +417,46 @@ def draw_basins(cfg: dict, train_file: Path, held_file: Path):
     eligible = sorted(b for b in candidates if b in complete.index)
     left_out = sorted(set(candidates) - set(eligible))
     n_held = int(cfg["data"]["n_ungauged_basins"])
-    if n_held < 1 or n_held >= len(eligible):
-        raise SystemExit(f"n_ungauged_basins must be between 1 and {len(eligible) - 1} ({len(eligible)} basins have "
-                         f"complete data).")
-    held = sorted(random.Random(HOLDOUT_SEED).sample(eligible, n_held))
-    train = [b for b in eligible if b not in set(held)]
+    n_total = cfg["data"].get("n_basins")
+    if n_total:
+        # a small study: n_basins of the eligible basins, spread evenly over the range of one attribute (one random
+        # basin from each of n_basins equal-sized strata of the sorted basins), the held-out ones spread the same way
+        n_total = int(n_total)
+        key = cfg["data"].get("stratify_by")
+        if n_total < 2 or n_total > len(eligible) or not 1 <= n_held < n_total:
+            raise SystemExit(f"data.n_basins must be between 2 and {len(eligible)}, n_ungauged_basins between 1 and "
+                             f"n_basins - 1.")
+        rng = random.Random(HOLDOUT_SEED)
+        if key:
+            values, miss = attribute_table(data_dir, [key])
+            if miss:
+                raise SystemExit(f"stratify_by: the CAMELS attribute files have no column {key!r}.")
+            values = values[key].dropna()
+            pool = sorted((b for b in eligible if b in values.index), key=lambda b: (values[b], b))
+            edges = [round(i * len(pool) / n_total) for i in range(n_total + 1)]
+            chosen = [rng.choice(pool[edges[i]:edges[i + 1]]) for i in range(n_total)]      # sorted by the attribute
+            picks = [min(n_total - 1, int((i + 0.5) * n_total / n_held)) for i in range(n_held)]
+            held = sorted(chosen[i] for i in picks)
+            how = (f"{n_total} basins, one random basin from each of {n_total} equal-sized strata of the "
+                   f"{len(pool)} eligible basins sorted by {key}; held out: {n_held} of them spread over the same "
+                   f"range")
+        else:
+            chosen = sorted(rng.sample(eligible, n_total))
+            held = sorted(rng.sample(chosen, n_held))
+            how = f"{n_total} random basins of the {len(eligible)} eligible; held out: random {n_held} of them"
+        train = sorted(b for b in chosen if b not in set(held))
+        how += f" (seed {HOLDOUT_SEED}); training basins: the other {len(train)}"
+    else:
+        if n_held < 1 or n_held >= len(eligible):
+            raise SystemExit(f"n_ungauged_basins must be between 1 and {len(eligible) - 1} ({len(eligible)} basins "
+                             f"have complete data).")
+        held = sorted(random.Random(HOLDOUT_SEED).sample(eligible, n_held))
+        train = [b for b in eligible if b not in set(held)]
+        how = (f"held-out basins: random {n_held} of the {len(eligible)} basins with complete data (seed "
+               f"{HOLDOUT_SEED}); training basins: the other {len(train)}")
     train_file.write_text("\n".join(train) + "\n")
     held_file.write_text("\n".join(held) + "\n")
-    (train_file.parent / "subset.txt").write_text(
-        f"held-out basins: random {n_held} of the {len(eligible)} basins with complete data (seed {HOLDOUT_SEED}); "
-        f"training basins: the other {len(train)}\n")
+    (train_file.parent / "subset.txt").write_text(how + "\n")
     (train_file.parent / "basins_left_out.txt").write_text("".join(f"{b}: incomplete static attributes\n"
                                                                    for b in left_out))
     return train, held
@@ -627,8 +659,11 @@ def run_cost_minutes(spec: Spec, cfg: dict, n_train: int) -> float:
         steps = e.depth()
         if spec.burn_in:
             steps *= (1 + spec.burn_in)
+    # sample steps: time steps of all rows the LSTM processes (batch x sequence); update steps: sequential steps
+    sample_steps = samples * (steps if spec.strategy in ("fssts", "mts") else e.length * (1 + (spec.burn_in or 0)))
     per_epoch = (samples / 1e6 * c["per_million_samples"] + upd / 1e3 * c["per_thousand_updates"]
-                 + upd * steps / 1e6 * c["per_million_update_steps"])
+                 + upd * steps / 1e6 * c["per_million_update_steps"]
+                 + sample_steps / 1e6 * float(c.get("per_million_sample_steps", 0.0)))
     return c["fixed_minutes"] + epochs_of(spec, cfg, n_train) * per_epoch
 
 

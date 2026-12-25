@@ -39,14 +39,18 @@ def test_diag_is_not_part_of_the_model():
     assert S.parse_model("par-d12-all+diag").id == "par-d12-all"
 
 
-def test_the_paper_config_expands_and_every_model_config_is_valid():
+ONE_DAY = S.DEFAULT_CONFIG.parent / "combined_paper_one_day.yml"
+
+
+@pytest.mark.parametrize("path, n_train", [(S.DEFAULT_CONFIG, 413), (ONE_DAY, 30)])
+def test_the_paper_config_expands_and_every_model_config_is_valid(path, n_train):
     from neuralhydrology.utils.config import Config
     from neuralhydrology.utils.persistentutils import validate_persistent_config
-    cfg = S.load_config()
+    cfg = S.load_config(path)
     plan = S.build_plan(cfg)
-    assert set(plan.tests) == set(cfg["tests"])
+    assert set(plan.tests) == set(cfg["tests"]) == set(S.TEST_KINDS)      # every test, in both files
     for (model_id, seed), entry in plan.trainings.items():
-        c = Config(S.nh_config(entry["spec"], seed, cfg, 413, entry["diag"]))
+        c = Config(S.nh_config(entry["spec"], seed, cfg, n_train, entry["diag"]))
         validate_persistent_config(c)
     # every comparison of where_it_helps refers to a trained model
     ids = {m for m, _ in plan.trainings}
@@ -123,3 +127,45 @@ def test_warm_up_evaluations_have_exactly_the_stated_warm_up(tmp_path):
         validate_persistent_config(c)
         assert c.eval_warmup_steps == steps
         assert c.eval_warmup_from_preceding_period == (steps > 0)
+
+
+
+def test_the_one_day_config_differs_from_the_full_one_only_in_size():
+    """Same data, split, model settings, statistics and synthetic test as the full study; smaller basin set, seeds and
+    lists."""
+    full, small = S.load_config(), S.load_config(ONE_DAY)
+    for key in ("periods", "resolutions", "main_models", "basin_groups", "figures"):
+        assert small[key] == full[key], key
+    for key in set(full["model"]) - {"validate_n_random_basins"}:
+        assert small["model"][key] == full["model"][key], key
+    assert small["statistics"] == full["statistics"]
+    assert small["tests"]["synthetic_memory"] == {**full["tests"]["synthetic_memory"], "priority": 1}
+    assert small["seeds"] == full["seeds"][:3]
+    assert small["data"]["n_basins"] == 40 and small["data"]["n_ungauged_basins"] == 10
+
+
+def test_stratified_basin_selection(tmp_path):
+    """n_basins spread over the range of stratify_by; the held-out basins spread the same way; reproducible."""
+    import copy
+    cfg = S.load_config(ONE_DAY, smoke=True)               # the repository's 4-basin test data
+    assert cfg["data"]["n_basins"] == 4 and cfg["data"]["stratify_by"] == "baseflow_index"
+    train, held = S.set_basins(cfg, tmp_path / "a")
+    assert len(train) == 2 and len(held) == 2 and not set(train) & set(held)
+    assert (tmp_path / "a" / "basin_lists" / "subset.txt").read_text().startswith("4 basins, one random basin")
+    assert S.set_basins(copy.deepcopy(cfg), tmp_path / "b") == (train, held)
+
+
+def test_sampler_state_age_for_several_basin_counts():
+    import cp_results as R
+    cfg = S.load_config(ONE_DAY)
+
+    class Ctx:
+        pass
+    ctx = Ctx()
+    ctx.cfg, ctx.n_train = cfg, 30
+    df = R.sampler_state_age(ctx)
+    assert sorted(df["n_train"].unique()) == [30, 413]
+    hom = df[df["strategy"] == "homogeneous"].set_index("n_train")["mean"]
+    assert hom[413] > 5 * hom[30]                          # the homogeneous state age grows with the basins
+    par_all = df[(df["strategy"] == "parallel") & (df["basins_per_batch"] == df["n_train"])]
+    assert (par_all["mean"] == 1).all()                    # every basin in every batch: age 1 at any scale
