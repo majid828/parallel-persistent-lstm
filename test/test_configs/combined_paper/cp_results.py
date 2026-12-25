@@ -557,12 +557,15 @@ def where_test(ctx: Context, main: dict, depth: dict):
         return {}
     data_dir = Path(ctx.cfg["data"]["data_dir"]).expanduser()
     attrs, _ = S.attribute_table(data_dir, list(dict.fromkeys(list(t["attributes"]) + ["baseflow_index"])))
+    tag = t.get("basins", "ungauged")            # gauged: training basins in the test period; ungauged: held out
+    if tag not in ("gauged", "ungauged"):
+        raise SystemExit(f"where_it_helps.basins must be gauged or ungauged, not {tag!r}")
     rows, corr, sig = [], [], []
     from scipy.stats import spearmanr
     for res in ("daily", "hourly"):
         for model, ref in t["comparisons"].get(res, []):
             a, b = S.parse_model(model), S.parse_model(ref)
-            da, db = paired_tables(ctx, "ungauged", a, b, res)
+            da, db = paired_tables(ctx, tag, a, b, res)
             if da is None or db is None or da.empty or db.empty:
                 continue
             m = da[["basin", "NSE"]].merge(db[["basin", "NSE"]], on="basin", suffixes=("", "_ref"))
@@ -579,7 +582,7 @@ def where_test(ctx: Context, main: dict, depth: dict):
                     corr.append({"resolution": res, "comparison": label, "attribute": k, "spearman_rho": rho,
                                  "p": p, "n": len(ok)})
         for spec in specs_of(ctx, "main", res):
-            df = model_metrics(ctx, "ungauged", spec, res, seeds=test_seeds(ctx, "main"))
+            df = model_metrics(ctx, tag, spec, res, seeds=test_seeds(ctx, "main"))
             if df is None or df.empty:
                 continue
             for metric in t["signatures"]:
@@ -671,13 +674,24 @@ def basin_groups(ctx: Context, main: dict):
 
 
 def sampler_state_age(ctx: Context):
-    """State age (updates between producing and using a cached state) of the repository's own samplers, for the
-    training-basin count of this study: one epoch, synthetic window lists, no data needed."""
+    """State age (updates between producing and using a cached state) of the repository's own samplers: one epoch,
+    synthetic window lists, no data needed. For this study's training basins and for every basin count listed in
+    tests.state_age.sampler_basins ('train' = this study's), e.g. all of CAMELS-US: the state age of the
+    homogeneous strategy grows with the number of basins, so a small study alone would understate it."""
+    t = ctx.cfg["tests"].get("state_age") or {}
+    counts = []
+    for n in t.get("sampler_basins") or ["train"]:
+        n = ctx.n_train if n == "train" else int(n)
+        if n >= 1 and n not in counts:
+            counts.append(n)
+    return pd.concat([_sampler_state_age(ctx, n) for n in counts], ignore_index=True)
+
+
+def _sampler_state_age(ctx: Context, N: int):
     import random
     from neuralhydrology.training.basetrainer import BasinChronoInterleaveBatchSampler
     from neuralhydrology.training.parallel_sampler import ParallelBasinBatchSampler
     rows = []
-    N = ctx.n_train
     windows = S.n_days(ctx.cfg["periods"]["train"]) // 12
     step = np.timedelta64(1, "D")
     t0 = np.datetime64("1990-10-01", "ns")
@@ -817,9 +831,9 @@ def write_report(ctx: Context, res: dict, figures: list):
                              "p_holm", "share_better", "n_basins"], 4)
     L += ["## 3. State age: staleness of reused states (comment 5)", ""]
     sa = res.get("state_age", {})
-    L += ["State age of the samplers for this study's training basins (updates between producing and using a "
-          "cached state; 12-day segments):", ""]
-    L += md(res.get("sampler"), ["strategy", "basins_per_batch", "mean", "median", "p95", "max"], 1)
+    L += ["State age of the samplers (updates between producing and using a cached state; 12-day segments), for "
+          "this study's training basins and for the basin counts in tests.state_age.sampler_basins:", ""]
+    L += md(res.get("sampler"), ["n_train", "strategy", "basins_per_batch", "mean", "median", "p95", "max"], 1)
     L += md(sa.get("summary"), ["resolution", "model", "state_age_median", "state_age_p90", "h_gap_median",
                                 "c_gap_median", "loss_gap_median", "grad_cos_median", "n_probes"], 4)
     L += md(sa.get("performance"), ["resolution", "model", "basins_per_batch", "burn_in", "median", "ci_low",

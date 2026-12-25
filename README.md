@@ -16,9 +16,10 @@ The repository contains **two training strategies** for the same persistent-stat
 Both strategies use the same model, the same segments, the same loss and the same evaluation code; only the way the
 segments are grouped into batches differs. The sections below explain both in detail.
 
-The configuration file with **every test of our paper** (the experiments planned after the review of our manuscript)
-is [`test/test_configs/combined_paper/combined_paper.yml`](test/test_configs/combined_paper/combined_paper.yml); see
-[Paper experiments](#8-paper-experiments-the-configuration-files-we-use).
+The configuration files with **every test of our paper** (the experiments planned after the review of our manuscript)
+are in [`test/test_configs/combined_paper/`](test/test_configs/combined_paper/): `combined_paper_one_day.yml`, the
+version we run (all tests on 40 basins, about one day on 2 GPUs), and `combined_paper.yml`, the same tests on all 516
+basins; see [Paper experiments](#8-paper-experiments-the-configuration-files-we-use).
 
 ---
 
@@ -361,6 +362,35 @@ python test/test_configs/combined_paper/combined_paper.py results --out-dir ~/co
   intervals, Wilcoxon tests and Holm's correction.
 - Set `data.data_dir` in the YAML file (or `--data-dir`) to your CAMELS-US folder.
 
+### The one-day version: `combined_paper_one_day.yml`
+
+**[`test/test_configs/combined_paper/combined_paper_one_day.yml`](test/test_configs/combined_paper/combined_paper_one_day.yml)
+is the configuration file we use to run the paper tests**: every one of the ten tests above, with the same data,
+split, model settings and statistics, on a smaller study that runs in about one day on 2 GPUs. What it changes:
+
+| | `combined_paper.yml` (full) | `combined_paper_one_day.yml` |
+|---|---|---|
+| Basins | 516 (413 train, 103 held out) | 40 spread over the baseflow index (30 train, 10 held out, spread the same way) |
+| Seeds | 5 (main models), 3 (other tests) | 3 |
+| Depth test | 5 daily and 4 hourly lengths per method | 3 daily and 2-3 hourly lengths per method |
+| Memory test | 5-6 context and warm-up lengths | 4-5 |
+| State-age test | 8, 32, 128 or all basins per batch | 3, 10 or all 30 basins per batch; state ages of both samplers also for 413 basins (from the samplers, no training) |
+| Timing benchmark | parallel batches of all training basins | parallel batches of 413 basins (random data: the full-scale cost) |
+| Where carrying helps | held-out basins | the 30 training basins in the test period |
+| Training (cost model) | about 66 GPU hours (old cost model) | about 17 GPU hours, about 25 with evaluations |
+
+```bash
+export PYTHONPATH=$PWD
+C=test/test_configs/combined_paper/combined_paper_one_day.yml
+python test/test_configs/combined_paper/combined_paper.py plan    --config $C --out-dir ~/combined_paper_one_day --draw-basins
+python test/test_configs/combined_paper/combined_paper.py run     --config $C --out-dir ~/combined_paper_one_day --gpus 0 1
+python test/test_configs/combined_paper/combined_paper.py results --config $C --out-dir ~/combined_paper_one_day
+```
+
+The basins are chosen with `data.n_basins` and `data.stratify_by` (one random basin from each of 40 equal-sized
+strata of the basins sorted by the attribute; reproducible), the training-time estimate of `plan` with `cost_model`
+(calibrated on the hourly homogeneous runs of the full study on our server).
+
 ### Earlier experiment configurations
 
 | Files | Experiments |
@@ -437,7 +467,7 @@ does not cover the helpers added in this repository, so use the tests above here
 | `neuralhydrology/datasetzoo/basedataset.py` | Segments on a fixed grid, basin index, warm-up from the preceding period |
 | `neuralhydrology/datasetzoo/fifteenminutecamelsus.py` | 15-minute CAMELS-US dataset |
 | `neuralhydrology/utils/persistentutils.py` | Shared helpers and configuration checks |
-| `test/test_configs/combined_paper/` | **The paper configuration file (`combined_paper.yml`) and its runner** |
+| `test/test_configs/combined_paper/` | **The paper configuration files (`combined_paper_one_day.yml`, `combined_paper.yml`) and their runner** |
 | `test/test_configs/` | Earlier experiment runners and configuration files |
 | `tools/` | Data diagnostics and checks |
 

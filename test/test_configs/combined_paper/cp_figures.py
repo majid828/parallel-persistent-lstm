@@ -142,26 +142,34 @@ def fig_state_age_samplers(ctx, res):
     df = res.get("sampler")
     if df is None or df.empty:
         return []
-    fig, ax = plt.subplots(figsize=(3.5, 2.6))
-    par = df[df["strategy"] == "parallel"].sort_values("basins_per_batch")
-    hom = df[df["strategy"] == "homogeneous"].iloc[0]
-    x = par["basins_per_batch"].to_numpy()
-    ax.fill_between(x, par["p05"], par["p95"], color=BLUE, alpha=0.15, lw=0)
-    ax.plot(x, par["mean"], color=BLUE, marker="o", label="Parallel strategy (mean, 5–95 %)")
-    ax.axhspan(hom["p05"], hom["p95"], color=GREEN, alpha=0.12, lw=0)
-    ax.axhline(hom["mean"], color=GREEN, lw=1.5, label="Homogeneous strategy (mean, 5–95 %)")
+    counts = sorted(df["n_train"].unique())
+    fig, ax = plt.subplots(figsize=(3.5, 2.6 + 0.25 * (len(counts) - 1)))
+    study = ctx.n_train
+    for n in counts:
+        d = df[df["n_train"] == n]
+        par = d[d["strategy"] == "parallel"].sort_values("basins_per_batch")
+        hom = d[d["strategy"] == "homogeneous"].iloc[0]
+        x = par["basins_per_batch"].to_numpy()
+        solid = n == study or len(counts) == 1
+        ls, mk = ("-", "o") if solid else ("--", "s")
+        tag = f"{n} basins" + (" (this study)" if n == study and len(counts) > 1 else "")
+        if solid:
+            ax.fill_between(x, par["p05"], par["p95"], color=BLUE, alpha=0.15, lw=0)
+            ax.axhspan(hom["p05"], hom["p95"], color=GREEN, alpha=0.12, lw=0)
+        ax.plot(x, par["mean"], color=BLUE, ls=ls, marker=mk, ms=3.5, mfc=BLUE if solid else "white",
+                label=f"Parallel, {tag}")
+        ax.axhline(hom["mean"], color=GREEN, lw=1.5, ls=ls, label=f"Homogeneous, {tag}")
     ax.set_xscale("log", base=2)
     ax.set_yscale("log")
     plain_log(ax, "x")
     plain_log(ax, "y")
-    n = int(df["n_train"].iloc[0])
     ax.set_xlabel("Basins per batch (parallel strategy)")
     ax.set_ylabel("State age (optimizer updates)")
-    ax.annotate(f"every basin in every batch:\nage = {par['mean'].iloc[-1]:.0f} update", xy=(x[-1], par["mean"].iloc[-1]),
-                xytext=(0.55, 0.30), textcoords="axes fraction", fontsize=7, color=BLUE,
-                arrowprops={"arrowstyle": "-", "color": BLUE, "lw": 0.6})
-    ax.legend(loc="upper right", fontsize=6.5)
-    ax.set_title(f"How stale is a carried state? ({n} basins, 12-day segments)", fontsize=8)
+    if len(counts) > 1:      # below the axes: the lines of the larger basin count run across the upper part
+        ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.24), ncol=2, fontsize=6, frameon=False)
+    else:
+        ax.legend(loc="upper right", fontsize=6.5)
+    ax.set_title("How stale is a carried state? (12-day segments; mean, band 5-95 %)", fontsize=7.5)
     return save(fig, ctx, "fig01_state_age_of_samplers")
 
 
@@ -787,7 +795,7 @@ def fig_hydrographs(ctx, res):
             plt.close(fig)
             continue
         ax.plot(obs.index[sel], obs[sel], color="#111111", lw=0.9, label="Observed", zorder=5)
-        ax.set_ylabel("Discharge (mm h⁻¹)")
+        ax.set_ylabel(r"Discharge (mm h$^{-1}$)")
         light_grid(ax)
         ax.legend(fontsize=6.3, ncol=5, loc="upper right")
         panel(ax, "", f"{RES_LABEL[r]} hydrograph, held-out basin {basin} (median-NSE basin of the reference model)")
