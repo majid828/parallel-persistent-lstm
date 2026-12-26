@@ -37,6 +37,9 @@ from neuralhydrology.utils.persistentutils import (contiguous_batches, infer_tim
 
 LOGGER = logging.getLogger(__name__)
 
+# Longest sequence given to the LSTM in one call when a persistent model is evaluated with a carried state.
+MAX_EVAL_STEPS = 16384
+
 
 class BaseTester(object):
     """Base class to run inference on a model."""
@@ -181,6 +184,7 @@ class BaseTester(object):
 
         items: List[Tuple[int, Any, Any]] = []
         step = None
+        window = 1
         for i in range(n):
             sample = ds[i]
             if "date" not in sample:
@@ -189,6 +193,7 @@ class BaseTester(object):
             if step is None:
                 step = infer_time_step(d[None, :], ds.frequencies[0] if ds.frequencies else None)
             items.append((i, d[0], d[-1]))
+            window = max(window, len(d))
 
         batch_size = int(self.cfg.batch_size)
         # With carried states the predictions do not depend on this chunking. Only the no-carry ablation does: it
@@ -197,6 +202,11 @@ class BaseTester(object):
         if bool(getattr(self.cfg, "ablate_state_carry", False)) and bool(getattr(self.cfg, "parallel_persistent",
                                                                                    False)):
             batch_size = 1
+        elif not bool(getattr(self.cfg, "ablate_state_carry", False)):
+            # The windows of a batch are run as one sequence, and cuDNN refuses very long ones
+            # (CUDNN_STATUS_NOT_SUPPORTED, e.g. 23 hourly windows of 4320 steps): at most MAX_EVAL_STEPS per call.
+            # With a carried state this changes no prediction.
+            batch_size = max(1, min(batch_size, MAX_EVAL_STEPS // window))
         batches = contiguous_batches(items, batch_size=batch_size, step=step)
 
         # evaluation drop_last behavior is configurable (default False: every window is evaluated)

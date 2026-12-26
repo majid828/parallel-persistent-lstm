@@ -747,3 +747,31 @@ def test_evaluation_does_not_depend_on_training_state_or_basin_order(tmp_path):
         a = first[basin]["1D"]["xr"]["QObs(mm/d)_sim"].values
         assert np.array_equal(a, reverse[basin]["1D"]["xr"]["QObs(mm/d)_sim"].values, equal_nan=True)
         assert np.array_equal(a, again[basin]["1D"]["xr"]["QObs(mm/d)_sim"].values, equal_nan=True)
+
+
+@pytest.mark.parametrize("strategy", ["homogeneous", "parallel"])
+def test_long_evaluation_batches_are_split_without_changing_predictions(tmp_path, monkeypatch, strategy):
+    """With a carried state, evaluation runs at most MAX_EVAL_STEPS time steps per call (cuDNN refuses very long
+    sequences, e.g. 23 hourly windows of 4320 steps), and splitting the batches changes no prediction."""
+    import neuralhydrology.evaluation.tester as tester_module
+    data_dir = _copy_data(tmp_path / "data", with_gaps=True)
+    cfg = _run_cfg(tmp_path / "run", data_dir, strategy, "carry", f"{strategy}_split")
+    cfg.update_config({"batch_size": 6})
+    _train(cfg)
+    whole = _test_results(cfg)
+    calls = []
+    original = tester_module.BaseTester._get_chrono_loader
+
+    def loader(self, ds):
+        out = original(self, ds)
+        calls.extend(len(b) * 30 for b in out.batch_sampler)
+        return out
+
+    monkeypatch.setattr(tester_module, "MAX_EVAL_STEPS", 60)
+    monkeypatch.setattr(tester_module.BaseTester, "_get_chrono_loader", loader)
+    split = _test_results(cfg)
+    assert calls and max(calls) <= 60
+    for basin in BASINS:
+        a = whole[basin]["1D"]["xr"]["QObs(mm/d)_sim"].values
+        b = split[basin]["1D"]["xr"]["QObs(mm/d)_sim"].values
+        assert np.allclose(a, b, rtol=0, atol=1e-6, equal_nan=True), basin
