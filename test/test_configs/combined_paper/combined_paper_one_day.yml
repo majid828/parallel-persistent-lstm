@@ -7,6 +7,9 @@
 #   - 40 CAMELS-US basins, spread over the range of the baseflow index (a measure of catchment memory): 30 train,
 #     10 are held out for the ungauged test (also spread over the baseflow index)
 #   - 3 seeds instead of 5, fewer segment / window lengths in the depth test, shorter lists in the memory test
+#   - the main comparison uses MATCHED lengths: every persistent model's segment is the FSSTS-LSTM input window
+#     (365 days daily, 4320 hours hourly), one segment per batch, so all models backpropagate over the same
+#     gradient depth and differ only in how batches are built and whether the state is carried
 #   - the state-age figure is also computed for all 413 CAMELS-US training basins (no training needed: the state age
 #     of the homogeneous strategy grows with the number of basins, so 30 basins alone would understate it)
 #   - the timing benchmark uses batches of 413 basins for the parallel strategy (random data: the full-scale cost)
@@ -72,9 +75,10 @@ resolutions:
   daily: {freq: 1D, warmup: 365}
   hourly: {freq: 1h, warmup: 8760}
 
+# Matched lengths: segment of every persistent model = FSSTS-LSTM input window (365 d, 4320 h), 1 segment per batch
 main_models:
-  daily: [fssts-d365, mts, homog-d365x8, par-d12-all]
-  hourly: [fssts-h4320, mts, homog-h438x8, par-h288-all]
+  daily: [fssts-d365, mts, homog-d365x1, par-d365-all]
+  hourly: [fssts-h4320, mts, homog-h4320x1, par-h4320-all]
 
 tests:
   main:
@@ -93,11 +97,14 @@ tests:
         - "fssts-d{90,365,730}"                    # FSSTS-LSTM: gradient depth = input window
         - "homog-d{12,365}x8"                      # homogeneous: gradient depth = 8 segments
         - "homog-d{12,365}x8+nocarry"
+        - homog-d365x1                             # homogeneous, 1 segment per batch (main comparison)
+        - homog-d365x1+nocarry
       hourly:
-        - "par-h{24,288,2160}-all"
-        - "par-h{24,288,2160}-all+nocarry"
+        - "par-h{24,288,2160,4320}-all"
+        - "par-h{24,288,2160,4320}-all+nocarry"
         - "fssts-h{720,4320}"
         - homog-h438x8
+        - homog-h4320x1
     evaluate: [gauged, ungauged]
 
   state_age:
@@ -111,15 +118,19 @@ tests:
         - homog-d365x8+diag
         - "par-d12-{3,10,all}+diag"                # parallel: state age ~ 30 / basins per batch (10, 3, 1)
         - "par-d12-3+burn{1,4}+diag"               # burn-in at the stalest parallel setting
+        - homog-d365x1+diag                        # the main-comparison models (matched lengths)
+        - par-d365-all+diag
       hourly:
         - homog-h438x8+diag
         - par-h288-all+diag
+        - homog-h4320x1+diag
+        - par-h4320-all+diag
     evaluate: [gauged, ungauged]
 
   memory_horizon:
     priority: 1
     answers: "Comment 4: how much past information the models use (evaluation only, no training)"
-    models: {daily: [par-d12-all, homog-d365x8, fssts-d365], hourly: [par-h288-all, fssts-h4320]}
+    models: {daily: [par-d365-all, homog-d365x1, fssts-d365], hourly: [par-h4320-all, homog-h4320x1, fssts-h4320]}
     basins: ungauged
     context: {daily: [30, 90, 365, 730], hourly: [168, 720, 4320, 8760]}
     warmup: {daily: [0, 30, 90, 365, 1095], hourly: [0, 168, 720, 8760]}
@@ -128,7 +139,7 @@ tests:
   train_deploy:
     priority: 1
     answers: "Comment 3 (practical value): NextGen runs the LSTM state forward; models trained with windows are not"
-    models: {daily: [fssts-d365, homog-d365x8, par-d12-all], hourly: [fssts-h4320, par-h288-all]}
+    models: {daily: [fssts-d365, homog-d365x1, par-d365-all], hourly: [fssts-h4320, homog-h4320x1, par-h4320-all]}
     basins: ungauged
     modes: [windowed, continuous_warm, continuous_cold]
 
@@ -153,9 +164,15 @@ tests:
            steps: 288}
         - {name: "Parallel 15-min, 1152 (12 d), 413 basins", strategy: parallel, resolution: 15min, batch: 413,
            steps: 1152}
+        # matched lengths (main comparison): segment = FSSTS-LSTM window, 1 segment per batch
+        - {name: "Homogeneous daily, 365 d x 1", strategy: homogeneous, resolution: daily, batch: 1, steps: 365}
+        - {name: "Homogeneous hourly, 4320 h x 1", strategy: homogeneous, resolution: hourly, batch: 1, steps: 4320}
+        - {name: "Parallel daily, 365 d, 413 basins", strategy: parallel, resolution: daily, batch: 413, steps: 365}
+        - {name: "Parallel hourly, 4320 h, 413 basins", strategy: parallel, resolution: hourly, batch: 413,
+           steps: 4320}
     scaling:
       basins: [10, 20, all]
-      models: [fssts-d365, homog-d365x8, par-d12-all]
+      models: [fssts-d365, homog-d365x1, par-d365-all]
       updates: 200
 
   where_it_helps:
@@ -164,14 +181,14 @@ tests:
     basins: gauged             # the 30 training basins in the test period (10 held-out basins are too few here)
     attributes: [baseflow_index, frac_snow, aridity, p_seasonality, high_prec_freq, area_gages2]
     comparisons:
-      daily: [[par-d12-all, fssts-d365], [par-d12-all, par-d12-all+nocarry], [par-d12-all, homog-d365x8]]
-      hourly: [[par-h288-all, fssts-h4320], [par-h288-all, par-h288-all+nocarry], [par-h288-all, mts]]
+      daily: [[par-d365-all, fssts-d365], [par-d365-all, par-d365-all+nocarry], [par-d365-all, homog-d365x1]]
+      hourly: [[par-h4320-all, fssts-h4320], [par-h4320-all, par-h4320-all+nocarry], [par-h4320-all, mts]]
     signatures: [FHV, FLV, Peak-Timing, Alpha-NSE, Beta-KGE]
 
   ordering_bias:
     priority: 2
     answers: "Persistent training runs forward in time within an epoch: are the last training years fitted best?"
-    models: {daily: [fssts-d365, homog-d365x8, par-d12-all]}
+    models: {daily: [fssts-d365, homog-d365x1, par-d365-all]}
     basins: gauged
 
   synthetic_memory:            # identical to combined_paper.yml
@@ -191,7 +208,7 @@ tests:
     seeds: [1, 2, 3]
 
 statistics:
-  reference: {daily: par-d12-all, hourly: par-h288-all}
+  reference: {daily: par-d365-all, hourly: par-h4320-all}
   n_bootstrap: 2000
   confidence: 0.95
   metrics: [NSE, KGE, Pearson-r, Alpha-NSE, Beta-KGE, FHV, FLV, Peak-Timing]

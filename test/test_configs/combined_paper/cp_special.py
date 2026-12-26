@@ -40,7 +40,14 @@ def special_dir(job: dict, out_dir: Path) -> Path:
 
 
 def special_done(job: dict, cfg: dict, out_dir: Path) -> bool:
-    return (special_dir(job, out_dir) / "done.json").is_file()
+    d = special_dir(job, out_dir)
+    if not (d / "done.json").is_file():
+        return False
+    if job["kind"] == "microbenchmark":      # timed again when the config lists cases that were not timed
+        f = d / "microbenchmark.csv"
+        want = {c["name"] for c in cfg["tests"]["cost"]["microbenchmark"]["cases"]}
+        return f.is_file() and want <= set(pd.read_csv(f)["name"])
+    return True
 
 
 def mark_done(d: Path, info: dict):
