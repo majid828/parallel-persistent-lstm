@@ -22,6 +22,9 @@ RES_LETTER = {"d": "daily", "h": "hourly"}
 STEPS_PER_DAY = {"daily": 1, "hourly": 24}
 TEST_KINDS = ("main", "depth_and_carry", "state_age", "memory_horizon", "train_deploy", "cost", "where_it_helps",
               "ordering_bias", "synthetic_memory", "missing_forcing")
+OPTIONAL_KINDS = ("tuning",)            # tests a configuration file may add (combined_paper_regimes.yml)
+ALL_KINDS = TEST_KINDS + OPTIONAL_KINDS
+TRAINED_TESTS = ("main", "depth_and_carry", "state_age", "memory_horizon", "train_deploy", "ordering_bias", "tuning")
 
 # The tiny version (--smoke-test) for the repository's 4-basin test data: it checks that every code path works, its
 # numbers mean nothing.
@@ -64,6 +67,10 @@ def apply_smoke(cfg: dict) -> dict:
                         "basin_lists_from": None})
     if cfg["data"].get("n_basins"):
         cfg["data"]["n_basins"] = 4              # the test data: 4 basins (exercises the stratified selection)
+    if cfg["data"].get("regimes"):               # the test data: 2 groups of 2 basins, 1 held out from each
+        cfg["data"]["regimes"] = {"stratify_by": "memory_days", "groups": [
+            {"name": "longer_memory", "where": {"memory_days": ["p50", None]}, "basins": 2, "ungauged": 1},
+            {"name": "shorter_memory", "where": {}, "basins": 2, "ungauged": 1}]}
     cfg["periods"] = copy.deepcopy(s["periods"])
     cfg["seeds"] = list(s["seeds"])
     m = cfg["model"]
@@ -115,6 +122,9 @@ class Spec:
     n_basins: Optional[int] = None  # parallel: basins per batch (None = every training basin)
     nocarry: bool = False
     burn_in: int = 0
+    lr_x: int = 1                 # +lrxK: the learning-rate schedule x K
+    lr_d: int = 1                 # +lrdK: the learning-rate schedule / K
+    upd: int = 0                  # +updK: at least K thousand optimizer updates (persistent; overrides min_updates)
     diag: bool = field(default=False, compare=False)
 
     @property
@@ -133,7 +143,22 @@ class Spec:
             name += "+nocarry"
         if self.burn_in:
             name += f"+burn{self.burn_in}"
+        if self.lr_x > 1:
+            name += f"+lrx{self.lr_x}"
+        if self.lr_d > 1:
+            name += f"+lrd{self.lr_d}"
+        if self.upd:
+            name += f"+upd{self.upd}"
         return name
+
+    @property
+    def lr_factor(self) -> float:
+        return self.lr_x / self.lr_d
+
+    @property
+    def base(self) -> "Spec":
+        """The same model at the default learning rate and update budget (the tuning variants' common base)."""
+        return replace(self, lr_x=1, lr_d=1, upd=0, diag=False)
 
     @property
     def safe(self) -> str:
@@ -180,9 +205,9 @@ def parse_model(name: str) -> Spec:
     m = _NAME.match(name.strip())
     if not m:
         raise ValueError(f"Model name '{name}' is not of the form fssts-d365, mts, homog-d365x8 or par-d12-all "
-                         f"(+nocarry, +burnN, +diag).")
+                         f"(+nocarry, +burnN, +lrxK, +lrdK, +updK, +diag).")
     opts = [o for o in m.group("opts").split("+") if o]
-    nocarry, burn, diag = False, 0, False
+    nocarry, burn, diag, lrx, lrd, upd = False, 0, False, 1, 1, 0
     for o in opts:
         if o == "nocarry":
             nocarry = True
@@ -190,11 +215,22 @@ def parse_model(name: str) -> Spec:
             diag = True
         elif re.fullmatch(r"burn\d+", o):
             burn = int(o[4:])
+        elif re.fullmatch(r"lr[xd]\d+", o):
+            k = int(o[3:])
+            if k < 2:
+                raise ValueError(f"'{name}': +{o[:3]}K needs K >= 2.")
+            lrx, lrd = (k, lrd) if o[2] == "x" else (lrx, k)
+        elif re.fullmatch(r"upd\d+", o):
+            upd = int(o[3:])
+            if upd < 1:
+                raise ValueError(f"'{name}': +updK needs K >= 1 (thousand updates).")
         else:
             raise ValueError(f"Unknown option '+{o}' in model name '{name}'.")
+    if lrx > 1 and lrd > 1:
+        raise ValueError(f"'{name}': +lrx and +lrd exclude each other.")
     if m.group("mts"):
-        if nocarry or burn:
-            raise ValueError(f"'{name}': +nocarry and +burn apply to persistent models only.")
+        if nocarry or burn or lrx > 1 or lrd > 1 or upd:
+            raise ValueError(f"'{name}': MTS-LSTM takes no options (it keeps the settings of Gauch et al.).")
         return Spec("mts", "both", diag=False)
     strategy = {"fssts": "fssts", "homog": "homogeneous", "par": "parallel"}[m.group("strategy")]
     res = RES_LETTER[m.group("res")]
@@ -205,15 +241,16 @@ def parse_model(name: str) -> Spec:
         raise ValueError(f"'{name}': a homogeneous model is homog-<d|h><segment>x<segments per batch>.")
     if strategy == "parallel" and (batch or not n):
         raise ValueError(f"'{name}': a parallel model is par-<d|h><segment>-<basins per batch|all>.")
-    if strategy == "fssts" and (batch or n or nocarry or burn or diag):
-        raise ValueError(f"'{name}': an FSSTS model is fssts-<d|h><window>, without options.")
+    if strategy == "fssts" and (batch or n or nocarry or burn or diag or upd):
+        raise ValueError(f"'{name}': an FSSTS model is fssts-<d|h><window>, with +lrxK or +lrdK as its only options.")
     if strategy == "fssts" and res == "hourly" and length % 24:
         raise ValueError(f"'{name}': the hourly FSSTS window must be a whole number of days (multiple of 24).")
     if burn and strategy != "parallel":
         raise ValueError(f"'{name}': burn-in is implemented for the parallel strategy only.")
     if burn and nocarry:
         raise ValueError(f"'{name}': burn-in and +nocarry exclude each other.")
-    return Spec(strategy, res, length, batch, None if n in (None, "all") else int(n), nocarry, burn, diag)
+    return Spec(strategy, res, length, batch, None if n in (None, "all") else int(n), nocarry=nocarry, burn_in=burn,
+                lr_x=lrx, lr_d=lrd, upd=upd, diag=diag)
 
 
 def model_names(entry, resolution: Optional[str] = None) -> List[str]:
@@ -251,8 +288,8 @@ def ceil_to(value: int, step: int) -> int:
     return int(math.ceil(value / step) * step) if step > 0 else int(value)
 
 
-def lr_schedule(lr: dict, epochs: int, base_epochs: int) -> dict:
-    lr = {int(k): float(v) for k, v in lr.items()}
+def lr_schedule(lr: dict, epochs: int, base_epochs: int, factor: float = 1.0) -> dict:
+    lr = {int(k): float(v) * factor for k, v in lr.items()}
     if epochs == base_epochs:
         return lr
     return {max(0, round(k * epochs / base_epochs)) if k else 0: v for k, v in sorted(lr.items())}
@@ -279,9 +316,10 @@ def updates_per_epoch(spec: Spec, cfg: dict, n_train: int) -> int:
 def epochs_of(spec: Spec, cfg: dict, n_train: int) -> int:
     m = cfg["model"]
     epochs = int(m["epochs"])
-    if spec.persistent and int(m.get("min_updates") or 0) > 0:
+    least = spec.upd * 1000 if spec.upd else int(m.get("min_updates") or 0)
+    if spec.persistent and least > 0:
         per = max(1, updates_per_epoch(spec, cfg, n_train))
-        epochs = max(epochs, math.ceil(int(m["min_updates"]) / per))
+        epochs = max(epochs, math.ceil(least / per))
     return epochs
 
 
@@ -304,7 +342,7 @@ def nh_config(spec: Spec, seed: int, cfg: dict, n_train: int, diag: Optional[dic
         "cache_validation_data": True, "save_validation_results": False, "metrics": list(m["metrics"]),
         "log_interval": 50, "log_tensorboard": False, "log_n_figures": 0,
         "hidden_size": m["hidden_size"], "epochs": epochs,
-        "learning_rate": lr_schedule(m["learning_rate"], epochs, int(m["epochs"])),
+        "learning_rate": lr_schedule(m["learning_rate"], epochs, int(m["epochs"]), spec.lr_factor),
         # about the same number of validations whatever the epochs (min_updates can raise them)
         "save_weights_every": epochs,
         "validate_every": min(epochs, max(1, round(int(m["validate_every"]) * epochs / int(m["epochs"])))),
@@ -378,6 +416,260 @@ def attribute_table(data_dir: Path, attributes: List[str]):
         [a for a in attributes if a not in table.columns]
 
 
+# ======================================================================================================================
+# Discharge memory and hydrological regimes (data.regimes)
+# ======================================================================================================================
+DERIVED_ATTRIBUTES = ("memory_days", "acf_365")
+
+
+def memory_index_file(out_dir: Path, cfg: dict) -> Path:
+    p = cfg["periods"]["train"]
+    return Path(out_dir) / "basin_lists" / f"memory_indices_{date(p[0]):%Y%m%d}-{date(p[1]):%Y%m%d}.csv"
+
+
+def _smooth_circular(a, half: int = 15):
+    """31-day moving mean of a day-of-year series, wrapping around the year end; NaN days are skipped."""
+    import numpy as np
+    ext = np.concatenate([a[-half:], a, a[:half]])
+    ok = np.isfinite(ext)
+    window = np.ones(2 * half + 1)
+    total = np.convolve(np.where(ok, ext, 0.0), window, "valid")
+    count = np.convolve(ok.astype(float), window, "valid")
+    return np.where(count > 0, total / np.maximum(count, 1), np.nan)
+
+
+def memory_of(hourly) -> dict:
+    """Discharge memory of one basin from an hourly discharge series (see memory_indices)."""
+    import numpy as np
+    import pandas as pd
+    s = pd.Series(np.asarray(hourly, float), index=pd.DatetimeIndex(hourly.index))
+    s[s < 0] = np.nan
+    g = s.groupby(s.index.floor("D"))
+    daily = g.mean().where(g.count() >= 12)
+    daily = daily.asfreq("D")
+    x = daily.to_numpy(float)
+    valid = int(np.isfinite(x).sum())
+    out = {"memory_days": np.nan, "acf_365": np.nan, "valid_days": valid}
+    if valid < max(60, min(3 * 365, len(x) // 2)):
+        return out
+    if len(x) >= 2 * 365:
+        doy = np.minimum(daily.index.day_of_year.to_numpy(), 365) - 1
+        mean = np.array([np.nanmean(x[doy == d]) if np.isfinite(x[doy == d]).any() else np.nan for d in range(365)])
+        sd = np.array([np.nanstd(x[doy == d]) if np.isfinite(x[doy == d]).sum() > 1 else np.nan for d in range(365)])
+        mean, sd = _smooth_circular(mean), _smooth_circular(sd)
+        z = (x - mean[doy]) / np.where(sd[doy] > 0, sd[doy], np.nan)
+    else:                                   # records shorter than two years (smoke test): 31-day high-pass
+        z = x - pd.Series(x).rolling(31, center=True, min_periods=5).mean().to_numpy()
+        z = z / np.nanstd(z)
+    K = min(365, len(z) // 3)
+    acf = np.full(K + 1, np.nan)
+    acf[0] = 1.0
+    for k in range(1, K + 1):
+        a, b = z[:-k], z[k:]
+        ok = np.isfinite(a) & np.isfinite(b)
+        if ok.sum() < 30:
+            break
+        acf[k] = np.corrcoef(a[ok], b[ok])[0, 1]
+    threshold = np.exp(-1.0)
+    below = np.flatnonzero(acf[1:] < threshold)
+    if below.size:
+        k = int(below[0]) + 1
+        prev = acf[k - 1]
+        out["memory_days"] = float((k - 1) + (prev - threshold) / (prev - acf[k])) if prev != acf[k] else float(k)
+    else:
+        out["memory_days"] = float(np.nanmax(np.flatnonzero(np.isfinite(acf))))      # censored at the last lag
+    if K >= 365:
+        out["acf_365"] = float(acf[365])
+    return out
+
+
+def memory_indices(cfg: dict, basins: List[str], cache: Path):
+    """Discharge memory of each basin, from its TRAINING-period discharge only (nothing of the validation or test
+    period enters the basin selection):
+
+      memory_days  e-folding time in days of the autocorrelation of standardised daily discharge anomalies (the
+                   31-day smoothed day-of-year mean and standard deviation removed, so that the seasonal cycle itself
+                   does not count as memory). For a linear reservoir driven by random rain it equals the residence
+                   time. Censored at the largest lag computed (365 days; a third of the record if that is shorter).
+      acf_365      autocorrelation of those anomalies at a lag of one year (carry-over between years).
+      valid_days   days with discharge (days with at least 12 observed hours).
+
+    Computed from the hourly CAMELS-US NetCDF file and cached in `cache` (basins not in it are added)."""
+    import numpy as np
+    import pandas as pd
+    have = None
+    if Path(cache).is_file():
+        have = pd.read_csv(cache, dtype={"basin": str}).set_index("basin")
+    todo = [b for b in basins if have is None or b not in have.index]
+    if todo:
+        import xarray
+        p = cfg["periods"]["train"]
+        start, end = pd.Timestamp(date(p[0])), pd.Timestamp(date(p[1])) + pd.Timedelta(hours=23)
+        nc = Path(cfg["data"]["data_dir"]).expanduser() / "hourly" / "usgs-streamflow-nldas_hourly.nc"
+        rows = []
+        with xarray.open_dataset(nc, drop_variables=["qualifiers"]) as ds:
+            names = {str(b).zfill(8): b for b in ds["basin"].values}
+            q = ds["qobs_mm_per_hour"]
+            for b in todo:
+                if b not in names:
+                    rows.append({"basin": b, "memory_days": np.nan, "acf_365": np.nan, "valid_days": 0})
+                    continue
+                series = q.sel(basin=names[b], date=slice(start, end)).to_series()
+                rows.append({"basin": b, **memory_of(series)})
+        new = pd.DataFrame(rows).set_index("basin")
+        have = new if have is None else pd.concat([have, new])
+        Path(cache).parent.mkdir(parents=True, exist_ok=True)
+        have.reset_index().to_csv(cache, index=False)
+    return have.reindex(basins)
+
+
+def basin_attributes(cfg: dict, basins: List[str], names: List[str], out_dir: Path):
+    """CAMELS attributes and derived ones (memory_days, acf_365) of `basins`, as one table indexed by basin."""
+    import pandas as pd
+    data_dir = Path(cfg["data"]["data_dir"]).expanduser()
+    camels = [n for n in names if n not in DERIVED_ATTRIBUTES]
+    table, missing = attribute_table(data_dir, camels)
+    if missing:
+        raise SystemExit(f"The CAMELS attribute files have no column(s) {missing}.")
+    table = table.reindex(basins)
+    derived = [n for n in names if n in DERIVED_ATTRIBUTES]
+    if derived:
+        mem = memory_indices(cfg, list(basins), memory_index_file(out_dir, cfg))
+        table = pd.concat([table, mem[derived]], axis=1)
+    return table.reindex(columns=list(dict.fromkeys(names)))
+
+
+def _threshold(value, values):
+    """A regime bound: a number, 'pNN' (the NN-th percentile over the eligible basins) or None (open)."""
+    import numpy as np
+    if value is None:
+        return None
+    if isinstance(value, str):
+        m = re.fullmatch(r"p(\d+(?:\.\d+)?)", value.strip())
+        if not m:
+            raise SystemExit(f"data.regimes: bound {value!r} is neither a number nor a percentile such as p80.")
+        return float(np.nanpercentile(values, float(m.group(1))))
+    return float(value)
+
+
+def _spread(pool: List[str], key, n: int, rng) -> List[str]:
+    """n basins of `pool`, one random basin from each of n equal-sized strata of the pool sorted by `key`."""
+    pool = sorted(pool, key=lambda b: (key[b], b))
+    if n >= len(pool):
+        return pool
+    edges = [round(i * len(pool) / n) for i in range(n + 1)]
+    return [rng.choice(pool[edges[i]:edges[i + 1]]) for i in range(n)]
+
+
+def regime_settings(cfg: dict) -> dict:
+    r = cfg["data"].get("regimes") or {}
+    groups = r.get("groups") or []
+    if not groups:
+        raise SystemExit("data.regimes needs a list 'groups' (name, where, basins, ungauged).")
+    names = [g["name"] for g in groups]
+    if len(set(names)) != len(names):
+        raise SystemExit("data.regimes: every group needs its own name.")
+    for g in groups:
+        if int(g.get("ungauged", 0)) >= int(g["basins"]) or int(g.get("ungauged", 0)) < 0:
+            raise SystemExit(f"data.regimes: group {g['name']!r} needs 0 <= ungauged < basins.")
+    return {"stratify_by": r.get("stratify_by"), "groups": groups}
+
+
+def draw_regime_basins(cfg: dict, eligible: List[str], out_dir: Path):
+    """Basins of a regime study: every eligible basin goes to the FIRST group whose bounds it meets (the groups are
+    mutually exclusive, in the order of the file; a group with `members` takes only the basins listed there); from
+    each group, `basins` are drawn spread evenly over
+    `stratify_by`, and `ungauged` of them, spread the same way, are held out. Writes regimes.csv (every eligible
+    basin: its group, whether it was drawn, the attributes the rules use)."""
+    import pandas as pd
+    rs = regime_settings(cfg)
+    used = list(dict.fromkeys([a for g in rs["groups"] for a in (g.get("where") or {})]
+                              + ([rs["stratify_by"]] if rs["stratify_by"] else [])
+                              + ["baseflow_index", "frac_snow", "aridity", "memory_days", "acf_365", "gauge_lat",
+                                 "gauge_lon"]))
+    table = basin_attributes(cfg, eligible, used, out_dir)
+    needed = list(dict.fromkeys([a for g in rs["groups"] for a in (g.get("where") or {})]
+                                + ([rs["stratify_by"]] if rs["stratify_by"] else [])))
+    ok = table[needed].notna().all(axis=1) if needed else pd.Series(True, index=table.index)
+    pool = [b for b in eligible if ok.get(b, False)]
+    dropped = [b for b in eligible if b not in set(pool)]
+    bounds = {}
+    for g in rs["groups"]:
+        bounds[g["name"]] = {a: (_threshold(lo, table.loc[pool, a].to_numpy(float)),
+                                 _threshold(hi, table.loc[pool, a].to_numpy(float)))
+                             for a, (lo, hi) in (g.get("where") or {}).items()}
+    group_of = {}
+    for b in pool:
+        for g in rs["groups"]:
+            members = g.get("members")
+            if members is not None and b not in {str(x).zfill(8) for x in members}:
+                continue
+            if all((lo is None or table.at[b, a] >= lo) and (hi is None or table.at[b, a] <= hi)
+                   for a, (lo, hi) in bounds[g["name"]].items()):
+                group_of[b] = g["name"]
+                break
+    rng = random.Random(HOLDOUT_SEED)
+    key_name = rs["stratify_by"]
+    train, held, lines, role = [], [], [], {}
+    for g in rs["groups"]:
+        members = sorted(b for b, n in group_of.items() if n == g["name"])
+        key = {b: (float(table.at[b, key_name]) if key_name else 0.0) for b in members}
+        want, n_held = int(g["basins"]), int(g.get("ungauged", 0))
+        chosen = _spread(members, key, want, rng)
+        chosen = sorted(chosen, key=lambda b: (key[b], b))
+        k = len(chosen)
+        n_held = min(n_held, max(0, k - 1))
+        picks = sorted({min(k - 1, int((i + 0.5) * k / n_held)) for i in range(n_held)}) if n_held else []
+        g_held = [chosen[i] for i in picks]
+        g_train = [b for b in chosen if b not in set(g_held)]
+        train += g_train
+        held += g_held
+        role.update({b: "train" for b in g_train})
+        role.update({b: "ungauged" for b in g_held})
+        rule = ", ".join(f"{a} {'>= %.3g' % lo if lo is not None else ''}{' and ' if lo is not None and hi is not None else ''}"
+                         f"{'<= %.3g' % hi if hi is not None else ''}".strip()
+                         for a, (lo, hi) in bounds[g["name"]].items()) \
+            or (f"{len(g['members'])} listed basins" if g.get("members") is not None else "every remaining basin")
+        short = f" (only {len(members)} basins qualify: all taken)" if len(members) < want else ""
+        lines.append(f"  {g['name']}: {rule}; {len(members)} basins qualify, {k} drawn{short}: {len(g_train)} train, "
+                     f"{len(g_held)} held out")
+    rows = table.loc[pool].copy()
+    rows.insert(0, "regime", [group_of.get(b, "") for b in pool])
+    rows.insert(1, "role", [role.get(b, "not drawn") for b in pool])
+    rows.index.name = "basin"
+    rows.reset_index().to_csv(Path(out_dir) / "basin_lists" / "regimes.csv", index=False)
+    how = (f"Regime study: {len(train) + len(held)} basins in {len(rs['groups'])} mutually exclusive groups (each basin "
+           f"belongs to the first group whose bounds it meets; percentile bounds are over the {len(pool)} eligible "
+           f"basins); within a group the basins are spread evenly over {key_name or 'a random order'} (one random "
+           f"basin from each of equal-sized strata; seed {HOLDOUT_SEED}). memory_days and acf_365 come from the "
+           f"training-period discharge only.\n" + "\n".join(lines)
+           + (f"\n  left out: {len(dropped)} basins without {', '.join(needed)}" if dropped else ""))
+    return sorted(train), sorted(held), how, dropped
+
+
+def regimes_of(out_dir: Path) -> dict:
+    """{basin: regime} of a regime study ({} for other studies)."""
+    import pandas as pd
+    f = Path(out_dir) / "basin_lists" / "regimes.csv"
+    if not f.is_file():
+        return {}
+    df = pd.read_csv(f, dtype={"basin": str})
+    return {b: r for b, r, role in zip(df["basin"], df["regime"], df["role"]) if role in ("train", "ungauged")}
+
+
+def planned_basin_counts(cfg: dict) -> Tuple[int, int]:
+    """(training, held-out) basins a config asks for, before they are drawn (516 basins in the hourly data)."""
+    d = cfg["data"]
+    if d.get("regimes"):
+        groups = regime_settings(cfg)["groups"]
+        held = sum(int(g.get("ungauged", 0)) for g in groups)
+        return sum(int(g["basins"]) for g in groups) - held, held
+    held = int(d.get("n_ungauged_basins", 0))
+    if d.get("n_basins"):
+        return int(d["n_basins"]) - held, held
+    return 516 - held, held
+
+
 def set_basins(cfg: dict, out_dir: Path) -> Tuple[List[str], List[str]]:
     """Training and held-out basins, drawn once per output folder (or copied from basin_lists_from) and reused."""
     import shutil
@@ -416,9 +708,14 @@ def draw_basins(cfg: dict, train_file: Path, held_file: Path):
     complete = table.dropna()
     eligible = sorted(b for b in candidates if b in complete.index)
     left_out = sorted(set(candidates) - set(eligible))
-    n_held = int(cfg["data"]["n_ungauged_basins"])
+    n_held = int(cfg["data"].get("n_ungauged_basins", 0))
     n_total = cfg["data"].get("n_basins")
-    if n_total:
+    no_index = []
+    if cfg["data"].get("regimes"):
+        if n_total:
+            raise SystemExit("data.regimes and data.n_basins exclude each other.")
+        train, held, how, no_index = draw_regime_basins(cfg, eligible, train_file.parent.parent)
+    elif n_total:
         # a small study: n_basins of the eligible basins, spread evenly over the range of one attribute (one random
         # basin from each of n_basins equal-sized strata of the sorted basins), the held-out ones spread the same way
         n_total = int(n_total)
@@ -457,8 +754,10 @@ def draw_basins(cfg: dict, train_file: Path, held_file: Path):
     train_file.write_text("\n".join(train) + "\n")
     held_file.write_text("\n".join(held) + "\n")
     (train_file.parent / "subset.txt").write_text(how + "\n")
-    (train_file.parent / "basins_left_out.txt").write_text("".join(f"{b}: incomplete static attributes\n"
-                                                                   for b in left_out))
+    (train_file.parent / "basins_left_out.txt").write_text(
+        "".join(f"{b}: incomplete static attributes\n" for b in left_out)
+        + "".join(f"{b}: no value of an attribute the regime rules use (memory_days: too little training-period "
+                  f"discharge)\n" for b in no_index))
     return train, held
 
 
@@ -514,6 +813,11 @@ def eval_tags(cfg: dict, name: str, spec: Spec, res: str) -> List[Tuple[str, dic
     t = cfg["tests"][name]
     tags = []
     if name in ("main", "depth_and_carry", "state_age"):
+        if "ungauged" in t.get("evaluate", []):
+            tags.append(("ungauged", {"kind": "ungauged", "resolution": res}))
+    elif name == "tuning":
+        # every variant on the VALIDATION period of the training basins (the choice), and the test period (the report)
+        tags.append(("validation", {"kind": "validation", "resolution": res}))
         if "ungauged" in t.get("evaluate", []):
             tags.append(("ungauged", {"kind": "ungauged", "resolution": res}))
     elif name == "memory_horizon":
@@ -575,8 +879,7 @@ def build_plan(cfg: dict, priority: Optional[int] = None, names: Optional[List[s
     # config -- and therefore its run folder -- does not depend on which tests are selected
     diag_of = {}
     for name, t in cfg["tests"].items():
-        if name in ("main", "depth_and_carry", "state_age", "memory_horizon", "train_deploy", "ordering_bias") \
-                and t.get("diagnostics"):
+        if name in TRAINED_TESTS and t.get("diagnostics"):
             for spec in test_models(cfg, name, ["daily", "hourly"]):
                 if spec.diag:
                     diag_of[spec.id] = t["diagnostics"]
@@ -591,7 +894,7 @@ def build_plan(cfg: dict, priority: Optional[int] = None, names: Optional[List[s
 
     for name in tests:
         t = cfg["tests"][name]
-        if name in ("main", "depth_and_carry", "state_age", "memory_horizon", "train_deploy", "ordering_bias"):
+        if name in TRAINED_TESTS:
             seeds = seeds_of(cfg, t)
             for spec in test_models(cfg, name, resolutions):
                 for seed in seeds:
@@ -669,13 +972,12 @@ def run_cost_minutes(spec: Spec, cfg: dict, n_train: int) -> float:
 
 def describe(spec: Spec) -> str:
     """Plain-language description of a model, for tables and legends."""
-    if spec.strategy == "fssts":
-        unit = "d" if spec.resolution == "daily" else "h"
-        return f"FSSTS-LSTM, {spec.length} {unit} window"
     if spec.strategy == "mts":
         return "MTS-LSTM"
     unit = "d" if spec.resolution == "daily" else "h"
-    if spec.strategy == "homogeneous":
+    if spec.strategy == "fssts":
+        text = f"FSSTS-LSTM, {spec.length} {unit} window"
+    elif spec.strategy == "homogeneous":
         text = f"Homogeneous, {spec.length} {unit} x {spec.batch}"
     else:
         text = f"Parallel, {spec.length} {unit}, {'all' if spec.n_basins is None else spec.n_basins} basins/batch"
@@ -683,6 +985,12 @@ def describe(spec: Spec) -> str:
         text += ", no carry"
     if spec.burn_in:
         text += f", burn-in {spec.burn_in}"
+    if spec.lr_x > 1:
+        text += f", LR x{spec.lr_x}"
+    if spec.lr_d > 1:
+        text += f", LR /{spec.lr_d}"
+    if spec.upd:
+        text += f", >= {spec.upd}k updates"
     return text
 
 
