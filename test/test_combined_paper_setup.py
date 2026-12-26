@@ -134,11 +134,12 @@ def test_the_one_day_config_differs_from_the_full_one_only_in_size():
     """Same data, split, model settings, statistics and synthetic test as the full study; smaller basin set, seeds and
     lists."""
     full, small = S.load_config(), S.load_config(ONE_DAY)
-    for key in ("periods", "resolutions", "main_models", "basin_groups", "figures"):
+    for key in ("periods", "resolutions", "basin_groups", "figures"):
         assert small[key] == full[key], key
     for key in set(full["model"]) - {"validate_n_random_basins"}:
         assert small["model"][key] == full["model"][key], key
-    assert small["statistics"] == full["statistics"]
+    assert {k: v for k, v in small["statistics"].items() if k != "reference"} == \
+        {k: v for k, v in full["statistics"].items() if k != "reference"}
     assert small["tests"]["synthetic_memory"] == {**full["tests"]["synthetic_memory"], "priority": 1}
     assert small["seeds"] == full["seeds"][:3]
     assert small["data"]["n_basins"] == 40 and small["data"]["n_ungauged_basins"] == 10
@@ -169,3 +170,19 @@ def test_sampler_state_age_for_several_basin_counts():
     assert hom[413] > 5 * hom[30]                          # the homogeneous state age grows with the basins
     par_all = df[(df["strategy"] == "parallel") & (df["basins_per_batch"] == df["n_train"])]
     assert (par_all["mean"] == 1).all()                    # every basin in every batch: age 1 at any scale
+
+
+
+def test_one_day_main_comparison_uses_matched_lengths():
+    """Every persistent model of the main comparison has the FSSTS-LSTM input window as its segment and one segment
+    per batch, so all main models backpropagate over the same gradient depth."""
+    cfg = S.load_config(ONE_DAY)
+    for res, models in cfg["main_models"].items():
+        specs = [S.parse_model(m) for m in models]
+        window = {s.length for s in specs if s.strategy == "fssts"}
+        assert len(window) == 1
+        persistent = [s for s in specs if s.persistent]
+        assert {s.strategy for s in persistent} == {"homogeneous", "parallel"}
+        for s in persistent:
+            assert s.length in window and s.depth_days() == specs[0].depth_days(), s.id
+        assert cfg["statistics"]["reference"][res] in models

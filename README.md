@@ -372,6 +372,7 @@ split, model settings and statistics, on a smaller study that runs in about one 
 |---|---|---|
 | Basins | 516 (413 train, 103 held out) | 40 spread over the baseflow index (30 train, 10 held out, spread the same way) |
 | Seeds | 5 (main models), 3 (other tests) | 3 |
+| Main comparison | homogeneous 365 d x 8, parallel 12 d (daily); 438 h x 8, 288 h (hourly) | matched lengths: every persistent segment = the FSSTS-LSTM window (365 d, 4320 h), 1 segment per batch, the same gradient depth for all models |
 | Depth test | 5 daily and 4 hourly lengths per method | 3 daily and 2-3 hourly lengths per method |
 | Memory test | 5-6 context and warm-up lengths | 4-5 |
 | State-age test | 8, 32, 128 or all basins per batch | 3, 10 or all 30 basins per batch; state ages of both samplers also for 413 basins (from the samplers, no training) |
