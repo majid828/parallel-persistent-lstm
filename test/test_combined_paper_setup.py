@@ -28,7 +28,8 @@ def test_model_names(name, strategy, depth):
 
 
 @pytest.mark.parametrize("bad", ["fssts-d365+nocarry", "homog-d12-all", "par-d12x8", "par-d12-8+burn2+nocarry",
-                                 "homog-d12x8+burn1", "fssts-h100", "lstm-d365"])
+                                 "homog-d12x8+burn1", "fssts-h100", "lstm-d365", "fssts-d365+upd10", "mts+lrx3",
+                                 "par-d12-all+lrx1", "par-d12-all+lrx3+lrd3", "par-d12-all+upd0"])
 def test_bad_model_names(bad):
     with pytest.raises(ValueError):
         S.parse_model(bad)
@@ -40,15 +41,17 @@ def test_diag_is_not_part_of_the_model():
 
 
 ONE_DAY = S.DEFAULT_CONFIG.parent / "combined_paper_one_day.yml"
+REGIMES = S.DEFAULT_CONFIG.parent / "combined_paper_regimes.yml"
 
 
-@pytest.mark.parametrize("path, n_train", [(S.DEFAULT_CONFIG, 413), (ONE_DAY, 30)])
-def test_the_paper_config_expands_and_every_model_config_is_valid(path, n_train):
+@pytest.mark.parametrize("path, n_train, kinds", [(S.DEFAULT_CONFIG, 413, S.TEST_KINDS), (ONE_DAY, 30, S.TEST_KINDS),
+                                                  (REGIMES, 179, S.ALL_KINDS)])
+def test_the_paper_config_expands_and_every_model_config_is_valid(path, n_train, kinds):
     from neuralhydrology.utils.config import Config
     from neuralhydrology.utils.persistentutils import validate_persistent_config
     cfg = S.load_config(path)
     plan = S.build_plan(cfg)
-    assert set(plan.tests) == set(cfg["tests"]) == set(S.TEST_KINDS)      # every test, in both files
+    assert set(plan.tests) == set(cfg["tests"]) == set(kinds)             # every test of the file
     for (model_id, seed), entry in plan.trainings.items():
         c = Config(S.nh_config(entry["spec"], seed, cfg, n_train, entry["diag"]))
         validate_persistent_config(c)
@@ -186,3 +189,96 @@ def test_one_day_main_comparison_uses_matched_lengths():
         for s in persistent:
             assert s.length in window and s.depth_days() == specs[0].depth_days(), s.id
         assert cfg["statistics"]["reference"][res] in models
+
+
+
+@pytest.mark.parametrize("name, factor, upd", [("fssts-d365+lrx3", 3.0, 0), ("homog-d365x1+lrd3", 1 / 3, 0),
+                                               ("par-d365-all+upd10", 1.0, 10), ("par-d365-32+lrx3+upd5", 3.0, 5)])
+def test_learning_rate_and_update_options(name, factor, upd):
+    spec = S.parse_model(name)
+    assert spec.lr_factor == pytest.approx(factor) and spec.upd == upd
+    assert S.parse_model(spec.id) == spec and spec.base == S.parse_model(name.split("+")[0])
+    cfg = S.load_config(REGIMES)
+    nh = S.nh_config(spec, 111, cfg, 179)
+    base = S.nh_config(spec.base, 111, cfg, 179)
+    if upd:
+        assert nh["epochs"] * S.updates_per_epoch(spec, cfg, 179) >= upd * 1000 > \
+            (nh["epochs"] - 1) * S.updates_per_epoch(spec, cfg, 179)
+    else:
+        assert nh["epochs"] == base["epochs"]
+        assert all(nh["learning_rate"][k] == pytest.approx(v * factor) for k, v in base["learning_rate"].items())
+
+
+def test_tuning_gives_every_strategy_the_same_budget_and_a_validation_evaluation():
+    cfg = S.load_config(REGIMES)
+    plan = S.build_plan(cfg, names=["tuning"])
+    specs = S.test_models(cfg, "tuning", ["daily"])
+    counts = {}
+    for s in specs:
+        counts[s.strategy] = counts.get(s.strategy, 0) + 1
+    assert len(set(counts.values())) == 1 and set(counts) == {"fssts", "homogeneous", "parallel"}
+    for s in specs:
+        for seed in S.seeds_of(cfg, cfg["tests"]["tuning"]):
+            assert plan.evals[("validation", s.id, seed)]["kind"] == "validation"
+    # each strategy's default is among its variants, so the tuned choice can only match or beat it on validation
+    main = {S.parse_model(m).strategy: S.parse_model(m) for m in cfg["main_models"]["daily"]}
+    for strategy in counts:
+        assert main[strategy] in specs
+
+
+def test_memory_index_recovers_a_linear_reservoir():
+    """memory_days of a linear reservoir driven by random rain is its residence time. From 13 years one basin's
+    estimate scatters (about +-20 % at 40 days: few independent memory spells), so the mean of 6 basins is checked;
+    a seasonal cycle alone must not count as memory."""
+    import numpy as np
+    import pandas as pd
+    days = pd.date_range("1990-10-01", "2003-09-30", freq="D")
+    for tau, tol in ((5.0, 0.15), (40.0, 0.2)):
+        estimates = []
+        for seed in range(6):
+            rng = np.random.default_rng(seed)
+            x = np.zeros(len(days))
+            for i in range(1, len(days)):
+                x[i] = np.exp(-1 / tau) * x[i - 1] + rng.normal()
+            q = 40 + x + 4 * np.sin(2 * np.pi * days.day_of_year / 365.25)
+            hourly = pd.Series(np.repeat(q, 24), index=pd.date_range(days[0], periods=24 * len(days), freq="h"))
+            estimates.append(S.memory_of(hourly)["memory_days"])
+        assert np.mean(estimates) == pytest.approx(tau, rel=tol), (tau, estimates)
+        if tau == 5.0:
+            assert max(estimates) < 1.2 * tau
+
+
+def test_percentile_bounds():
+    import numpy as np
+    v = np.arange(101, dtype=float)
+    assert S._threshold("p80", v) == pytest.approx(80) and S._threshold(0.3, v) == 0.3 and S._threshold(None, v) is None
+    with pytest.raises(SystemExit):
+        S._threshold("80%", v)
+
+
+def test_regime_selection_on_the_test_data(tmp_path):
+    cfg = S.load_config(REGIMES, smoke=True)
+    train, held = S.set_basins(cfg, tmp_path)
+    assert len(train) == 2 and len(held) == 2 and not set(train) & set(held)
+    regimes = S.regimes_of(tmp_path)
+    assert set(regimes) == set(train) | set(held)
+    assert sorted(regimes.values()) == ["longer_memory", "longer_memory", "shorter_memory", "shorter_memory"]
+    import pandas as pd
+    df = pd.read_csv(tmp_path / "basin_lists" / "regimes.csv", dtype={"basin": str}).set_index("basin")
+    longer = df[df["regime"] == "longer_memory"]["memory_days"]
+    shorter = df[df["regime"] == "shorter_memory"]["memory_days"]
+    assert longer.min() >= shorter.max()
+    # the memory index uses the training period only, and is cached
+    assert S.memory_index_file(tmp_path, cfg).is_file()
+    assert S.planned_basin_counts(S.load_config(REGIMES)) == (179, 40)
+
+
+def test_listed_members_form_their_own_group(tmp_path):
+    cfg = S.load_config(REGIMES, smoke=True)
+    cfg["data"]["regimes"]["groups"] = [
+        {"name": "listed", "members": ["01022500"], "basins": 1, "ungauged": 0},
+        {"name": "rest", "basins": 3, "ungauged": 2}]
+    train, held = S.set_basins(cfg, tmp_path)
+    regimes = S.regimes_of(tmp_path)
+    assert regimes["01022500"] == "listed" and "01022500" in train
+    assert len(held) == 2 and sum(r == "rest" for r in regimes.values()) == 3

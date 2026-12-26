@@ -17,9 +17,11 @@ Both strategies use the same model, the same segments, the same loss and the sam
 segments are grouped into batches differs. The sections below explain both in detail.
 
 The configuration files with **every test of our paper** (the experiments planned after the review of our manuscript)
-are in [`test/test_configs/combined_paper/`](test/test_configs/combined_paper/): `combined_paper_one_day.yml`, the
-version we run (all tests on 40 basins, about one day on 2 GPUs), and `combined_paper.yml`, the same tests on all 516
-basins; see [Paper experiments](#8-paper-experiments-the-configuration-files-we-use).
+are in [`test/test_configs/combined_paper/`](test/test_configs/combined_paper/): `combined_paper_regimes.yml`, the
+regime study for the publication (about 220 basins chosen by hydrological regime, equal-budget tuning, per-regime and
+seasonal statistics; about 2 days on 2 GPUs), `combined_paper_one_day.yml`, the pilot (all tests on 40 basins, about
+one day), and `combined_paper.yml`, the same tests on all 516 basins; see
+[Paper experiments](#8-paper-experiments-the-configuration-files-we-use).
 
 ---
 
@@ -392,6 +394,40 @@ The basins are chosen with `data.n_basins` and `data.stratify_by` (one random ba
 strata of the basins sorted by the attribute; reproducible), the training-time estimate of `plan` with `cost_model`
 (calibrated on the hourly homogeneous runs of the full study on our server).
 
+### The regime study: `combined_paper_regimes.yml`
+
+**[`test/test_configs/combined_paper/combined_paper_regimes.yml`](test/test_configs/combined_paper/combined_paper_regimes.yml)**
+asks where the persistent strategies should beat window training, and tests it fairly. Same runner, data, split and
+model settings; what it adds:
+
+| | What | Why (reviewer comment) |
+|---|---|---|
+| Basins by regime | `data.regimes`: mutually exclusive groups defined **before training, from training-period data only**: long memory (top fifth of `memory_days`), snow (`frac_snow` >= 0.3), dry (`aridity` >= 1), flashy (bottom fifth of `memory_days`, little snow: the negative control), intermediate; 40 basins each (32 train, 8 held out), spread over `memory_days`; plus the EAAI nonstationary (12) and Pacific-Northwest snow (7) basins | 3, 4: the regimes where memory should matter, a control where it should not, and the two groups of comment 3 |
+| Memory index | `memory_days`: e-folding time of the autocorrelation of standardised daily discharge anomalies, 1990-2003 (the residence time of a linear reservoir); `acf_365`: their one-year autocorrelation | 4: a physical, pre-specified measure of catchment memory |
+| Matched lengths, 5 seeds | segment = FSSTS-LSTM window (365 d, 4320 h), 1 segment per batch; identical settings | 2, 5 |
+| Equal-budget tuning | `tests.tuning`: 4 variants per strategy (learning rate /3, x1, x3, and one budget knob: `+lrd10`, `homog-d365x4`, `+upd10`, 32 basins per batch); each strategy's best chosen on the **validation** period; the test period only reports the choice | 2: every strategy at its best for the same effort |
+| Per-regime and seasonal statistics | every comparison within each regime (Holm over regimes and pairs) and by season; TOST equivalence test (margin 0.02 NSE) for "no difference"; gain vs `memory_days` with a bootstrap interval of Spearman's rho | 3, 4, 5 |
+| Deep and long baselines | FSSTS windows of 90 d to 4 years, homogeneous 4-year gradient depth, carry vs reset at 30 d to 4 years | 4: truncation length, memory persistence, state reset |
+| Synthetic basins | residence times 30-1800 d, with a model deep enough (homogeneous 4 x 365 d) to learn the longest | 4: known memory beyond the window |
+| New figures | regime map, gains by regime, gains by season, accuracy vs training time (frontier), tuning | 3, 4 |
+
+New model options: `+lrxK` and `+lrdK` (learning-rate schedule x K or / K) and `+updK` (at least K thousand optimizer
+updates, persistent models). New evaluation: `validation` (training basins, validation period; tuning only).
+
+```bash
+export PYTHONPATH=$PWD
+C=test/test_configs/combined_paper/combined_paper_regimes.yml
+python test/test_configs/combined_paper/combined_paper.py plan    --config $C --out-dir ~/combined_paper_regimes --draw-basins
+python test/test_configs/combined_paper/combined_paper.py run     --config $C --out-dir ~/combined_paper_regimes --gpus 0 1
+python test/test_configs/combined_paper/combined_paper.py results --config $C --out-dir ~/combined_paper_regimes
+```
+
+`plan --draw-basins` draws the basins and writes `basin_lists/regimes.csv` (every eligible basin with its regime,
+whether it was drawn and its attributes) and `subset.txt` (the thresholds and how many basins qualified per regime).
+The cost model estimates about 109 GPU hours of training (it overestimated hourly FSSTS-LSTM about 1.8 x in the pilot).
+Hourly FSSTS-LSTM is about a third of it: `--tests main tuning where_it_helps` first gives the headline comparison
+early; finished runs are kept.
+
 ### Earlier experiment configurations
 
 | Files | Experiments |
@@ -468,7 +504,7 @@ does not cover the helpers added in this repository, so use the tests above here
 | `neuralhydrology/datasetzoo/basedataset.py` | Segments on a fixed grid, basin index, warm-up from the preceding period |
 | `neuralhydrology/datasetzoo/fifteenminutecamelsus.py` | 15-minute CAMELS-US dataset |
 | `neuralhydrology/utils/persistentutils.py` | Shared helpers and configuration checks |
-| `test/test_configs/combined_paper/` | **The paper configuration files (`combined_paper_one_day.yml`, `combined_paper.yml`) and their runner** |
+| `test/test_configs/combined_paper/` | **The paper configuration files (`combined_paper_regimes.yml`, `combined_paper_one_day.yml`, `combined_paper.yml`) and their runner** |
 | `test/test_configs/` | Earlier experiment runners and configuration files |
 | `tools/` | Data diagnostics and checks |
 

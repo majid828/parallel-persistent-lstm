@@ -11,11 +11,16 @@ Scoring (every test):
   * Comparisons are paired per basin: median difference with a bootstrap 95 % interval (basins resampled), two-sided
     Wilcoxon signed-rank test, Holm's correction over the comparisons of one table, share of basins where a model is
     better. For FHV, FLV, Peak-Timing the absolute value, for Alpha-NSE and Beta-KGE the distance to 1 is compared
-    (smaller is better).
+    (smaller is better). With statistics.equivalence_margin (NSE units), a two one-sided Wilcoxon test (TOST) also
+    asks whether two models are practically equivalent (|median difference| < margin): p_equiv.
+  * Regime studies (data.regimes): every comparison is also made within each regime, with Holm's correction over the
+    regimes and comparisons of a table, and by season (DJF, MAM, JJA, SON). The tuning test chooses each strategy's
+    variant on the VALIDATION period only and reports the chosen variants on the test period.
 Writes <out-dir>/results/: RESULTS.md, tables/*.csv, figures/*.png|pdf, cache/ (per-basin metrics, reused).
 """
 import json
 import pickle
+from dataclasses import replace
 import re
 import warnings
 from datetime import datetime
@@ -53,6 +58,12 @@ class Context:
         self.metrics = list(cfg["statistics"]["metrics"])
         self.notes = []
         self.windows = {res: self._common_window(res) for res in ("daily", "hourly")}
+        self.regimes = S.regimes_of(out_dir)                                   # {basin: regime}, regime studies only
+        self.regime_order = [g["name"] for g in (cfg["data"].get("regimes") or {}).get("groups", [])] \
+            if cfg["data"].get("regimes") else []
+
+    def window_of(self, res: str, period: str = "test"):
+        return self.windows[res] if period == "test" else self._common_window(res, period)
 
     # -- run lookup ----------------------------------------------------------------------------------------------------
     def diag_of(self, spec, seed):
@@ -76,7 +87,7 @@ class Context:
                 f = run / "test" / f"model_epoch{epochs:03d}" / "test_results.p"
             else:
                 d = self.CP.eval_dir(self.out, tag, spec, seed)
-                details = {"kind": "trainperiod"} if tag == "trainperiod" else {"kind": "x"}
+                details = {"kind": tag if tag in ("trainperiod", "validation") else "x"}
                 f = self.CP.eval_result_file(d, details)
                 meta = d / "eval.json"
                 if not meta.is_file() or json.loads(meta.read_text()).get("trained_run") != str(run):
@@ -86,8 +97,8 @@ class Context:
         return out
 
     # -- scoring window --------------------------------------------------------------------------------------------------
-    def _common_window(self, res: str):
-        p = self.cfg["periods"]["test"]
+    def _common_window(self, res: str, period: str = "test"):
+        p = self.cfg["periods"][period]
         start = pd.Timestamp(S.date(p[0]))
         end = pd.Timestamp(S.date(p[1])) + (pd.Timedelta(hours=23) if res == "hourly" else pd.Timedelta(0))
         n = S.n_days(p) * S.STEPS_PER_DAY[res]
@@ -251,8 +262,27 @@ def paired(ctx: Context, a: pd.DataFrame, b: pd.DataFrame, metric: str = "NSE") 
         p = float(wilcoxon(da, db).pvalue) if np.any(da != db) else 1.0
     except ValueError:
         p = np.nan
-    return {"n_basins": len(m), "median_diff": float(np.median(diff)), "ci_low": lo, "ci_high": hi, "p": p,
-            "share_better": float(np.mean(improvement > 0))}
+    out = {"n_basins": len(m), "median_diff": float(np.median(diff)), "ci_low": lo, "ci_high": hi, "p": p,
+           "share_better": float(np.mean(improvement > 0))}
+    margin = ctx.cfg["statistics"].get("equivalence_margin")
+    if margin and metric in HIGHER_BETTER:
+        out["p_equiv"] = tost(improvement, float(margin))
+    return out
+
+
+def tost(diff, margin: float) -> float:
+    """Two one-sided Wilcoxon signed-rank tests: p of 'the median difference lies within (-margin, margin)'."""
+    from scipy.stats import wilcoxon
+    d = np.asarray(diff, float)
+    d = d[np.isfinite(d)]
+    if len(d) < 5:
+        return np.nan
+    try:
+        lower = wilcoxon(d + margin, alternative="greater").pvalue
+        upper = wilcoxon(d - margin, alternative="less").pvalue
+    except ValueError:
+        return np.nan
+    return float(max(lower, upper))
 
 
 def summarize(ctx: Context, df: pd.DataFrame, metric: str = "NSE") -> dict:
@@ -396,7 +426,7 @@ def depth_test(ctx: Context):
                              **summarize(ctx, df), **run_cost(ctx, spec)})
             for spec in specs:
                 if spec.persistent and not spec.nocarry:
-                    twin = S.Spec(spec.strategy, spec.resolution, spec.length, spec.batch, spec.n_basins, True)
+                    twin = replace(spec, nocarry=True, burn_in=0, diag=False)
                     if spec.id in tables and twin.id in tables:
                         ta, tb = paired_tables(ctx, tag, spec, twin, res, seeds)
                         if ta is None or tb is None or ta.empty or tb.empty:
@@ -570,8 +600,8 @@ def where_test(ctx: Context, main: dict, depth: dict):
     t = ctx.cfg["tests"].get("where_it_helps")
     if not t:
         return {}
-    data_dir = Path(ctx.cfg["data"]["data_dir"]).expanduser()
-    attrs, _ = S.attribute_table(data_dir, list(dict.fromkeys(list(t["attributes"]) + ["baseflow_index"])))
+    attrs = S.basin_attributes(ctx.cfg, ctx.train_basins + ctx.held_basins,
+                               list(dict.fromkeys(list(t["attributes"]) + ["baseflow_index"])), ctx.out)
     tag = t.get("basins", "ungauged")            # gauged: training basins in the test period; ungauged: held out
     if tag not in ("gauged", "ungauged"):
         raise SystemExit(f"where_it_helps.basins must be gauged or ungauged, not {tag!r}")
@@ -594,8 +624,11 @@ def where_test(ctx: Context, main: dict, depth: dict):
                 ok = m[["dNSE", k]].dropna()
                 if len(ok) >= 5:
                     rho, p = spearmanr(ok["dNSE"], ok[k])
+                    lo, hi = bootstrap_spearman_ci(ok["dNSE"].to_numpy(), ok[k].to_numpy(),
+                                                   int(ctx.cfg["statistics"]["n_bootstrap"]),
+                                                   float(ctx.cfg["statistics"]["confidence"]))
                     corr.append({"resolution": res, "comparison": label, "attribute": k, "spearman_rho": rho,
-                                 "p": p, "n": len(ok)})
+                                 "rho_ci_low": lo, "rho_ci_high": hi, "p": p, "n": len(ok)})
         for spec in specs_of(ctx, "main", res):
             df = model_metrics(ctx, tag, spec, res, seeds=test_seeds(ctx, "main"))
             if df is None or df.empty:
@@ -604,7 +637,25 @@ def where_test(ctx: Context, main: dict, depth: dict):
                 if metric in df:
                     sig.append({"resolution": res, "model": spec.id, "metric": metric,
                                 "median_abs_error": float(np.nanmedian(DISTANCE[metric](df[metric].to_numpy())))})
-    return {"per_basin": pd.DataFrame(rows), "correlations": pd.DataFrame(corr), "signatures": pd.DataFrame(sig)}
+    corr = _holm_by(pd.DataFrame(corr), ["resolution", "comparison"])
+    return {"per_basin": pd.DataFrame(rows), "correlations": corr, "signatures": pd.DataFrame(sig)}
+
+
+def bootstrap_spearman_ci(x, y, n_boot: int, conf: float, seed: int = 0):
+    """Bootstrap interval (basins resampled) of Spearman's rho: the dose-response of a gain to a basin attribute."""
+    from scipy.stats import rankdata
+    x, y = np.asarray(x, float), np.asarray(y, float)
+    if len(x) < 5:
+        return np.nan, np.nan
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, len(x), size=(min(n_boot, 2000), len(x)))
+    rx, ry = np.apply_along_axis(rankdata, 1, x[idx]), np.apply_along_axis(rankdata, 1, y[idx])
+    rx -= rx.mean(axis=1, keepdims=True)
+    ry -= ry.mean(axis=1, keepdims=True)
+    den = np.sqrt((rx ** 2).sum(axis=1) * (ry ** 2).sum(axis=1))
+    rho = np.where(den > 0, (rx * ry).sum(axis=1) / np.where(den > 0, den, 1), np.nan)
+    a = (1 - conf) / 2
+    return float(np.nanquantile(rho, a)), float(np.nanquantile(rho, 1 - a))
 
 
 def ordering_test(ctx: Context):
@@ -675,12 +726,220 @@ def missing_test(ctx: Context):
     return {"per_basin": df, "summary": df.groupby(["test", "model", "eval_mode"])["NSE"].median().reset_index()}
 
 
+# ======================================================================================================================
+# Regime studies: tuning on validation, per-regime and seasonal comparisons
+# ======================================================================================================================
+def _holm_by(df: pd.DataFrame, keys: list, col: str = "p", out: str = "p_holm"):
+    if df.empty or col not in df:
+        return df
+    df[out] = np.nan
+    for _, idx in df.groupby(keys).groups.items():
+        df.loc[idx, out] = holm(df.loc[idx, col])
+    return df
+
+
+def tuning_test(ctx: Context):
+    """Each strategy's variants (learning rate, update budget, basins or segments per batch): the variant with the
+    best median NSE on the VALIDATION period of the training basins is chosen; the chosen variants are then compared
+    on the test period (gauged and held-out basins). The test period plays no part in the choice."""
+    t = ctx.cfg["tests"].get("tuning")
+    if not t:
+        return {}
+    seeds = test_seeds(ctx, "tuning")
+    rows, chosen, stats = [], [], []
+    for res in ("daily", "hourly"):
+        specs = specs_of(ctx, "tuning", res)
+        if not specs:
+            continue
+        win = ctx.window_of(res, "validation")
+        res_rows = []
+        for spec in specs:
+            row = {"resolution": res, "strategy": spec.strategy, "model": spec.id, "label": S.describe(spec),
+                   "lr_factor": spec.lr_factor, "epochs": S.epochs_of(spec, ctx.cfg, ctx.n_train),
+                   "updates": S.epochs_of(spec, ctx.cfg, ctx.n_train) * S.updates_per_epoch(spec, ctx.cfg, ctx.n_train)}
+            for tag, col, window in (("validation", "validation_NSE", win), ("gauged", "test_gauged_NSE", None),
+                                     ("ungauged", "test_ungauged_NSE", None)):
+                df = model_metrics(ctx, tag, spec, res, window=window, seeds=seeds)
+                row[col] = float(np.nanmedian(df["NSE"])) if df is not None and not df.empty else np.nan
+            row.update(run_cost(ctx, spec))
+            res_rows.append(row)
+        df = pd.DataFrame(res_rows)
+        df["chosen"] = False
+        winners = {}
+        for strategy, g in df.groupby("strategy"):
+            g = g.dropna(subset=["validation_NSE"])
+            if g.empty:
+                continue
+            best = g.sort_values(["validation_NSE", "model"], ascending=[False, True]).index[0]
+            df.loc[best, "chosen"] = True
+            winners[strategy] = df.loc[best, "model"]
+            chosen.append({"resolution": res, "strategy": strategy, "model": winners[strategy],
+                           "validation_NSE": df.loc[best, "validation_NSE"], "n_variants": len(g),
+                           "n_variants_planned": int((df["strategy"] == strategy).sum())})
+        counts = df.groupby("strategy").size()
+        if counts.nunique() > 1:
+            ctx.notes.append(f"tuning ({res}): unequal numbers of variants per strategy {dict(counts)} -- the budget "
+                             f"is not the same for every strategy")
+        rows.append(df)
+        by_id = {s.id: s for s in specs}
+        pairs = [(a, b) for a, b in (("parallel", "fssts"), ("homogeneous", "fssts"), ("parallel", "homogeneous"))
+                 if a in winners and b in winners]
+        for tag in ("gauged", "ungauged"):
+            for a, b in pairs:
+                ta, tb = paired_tables(ctx, tag, by_id[winners[a]], by_id[winners[b]], res, seeds)
+                if ta is None or tb is None or ta.empty or tb.empty:
+                    continue
+                for metric in ctx.metrics:
+                    stats.append({"resolution": res, "test": tag, "model": winners[a], "against": winners[b],
+                                  "metric": metric, **paired(ctx, ta, tb, metric)})
+    st = _holm_by(pd.DataFrame(stats), ["resolution", "test", "metric"])
+    return {"variants": pd.concat(rows) if rows else pd.DataFrame(), "chosen": pd.DataFrame(chosen), "stats": st}
+
+
+def comparison_pairs(ctx: Context, res: str, test: str = "main"):
+    """(model, against) pairs of the regime and seasonal tables: statistics.regime_comparisons, else the reference
+    model against every other model of the test."""
+    pairs = (ctx.cfg["statistics"].get("regime_comparisons") or {}).get(res)
+    ids = [s.id for s in specs_of(ctx, test, res)]
+    if pairs:
+        return [(a, b) for a, b in pairs if a in ids and b in ids]
+    ref = ctx.cfg["statistics"]["reference"].get(res)
+    return [(ref, o) for o in ids if ref in ids and o != ref]
+
+
+def regime_test(ctx: Context, tuning: dict):
+    """Main comparison (and the tuned variants) within each regime: median NSE per model, paired tests of each pair
+    of statistics.regime_comparisons with Holm's correction over regimes and pairs (per resolution, test, metric)."""
+    if not ctx.regimes:
+        return {}
+    order = ctx.regime_order or sorted(set(ctx.regimes.values()))
+    seeds = test_seeds(ctx, "main")
+    summary, stats = [], []
+    sources = [("main", lambda res: comparison_pairs(ctx, res))]
+    chosen = tuning.get("chosen") if tuning else None
+    if chosen is not None and not chosen.empty:
+        def tuned_pairs(res):
+            w = dict(zip(chosen[chosen["resolution"] == res]["strategy"], chosen[chosen["resolution"] == res]["model"]))
+            return [(w[a], w[b]) for a, b in (("parallel", "fssts"), ("homogeneous", "fssts")) if a in w and b in w]
+        sources.append(("tuned", tuned_pairs))
+    for source, pairs_of in sources:
+        test_name = "main" if source == "main" else "tuning"
+        s_seeds = seeds if source == "main" else test_seeds(ctx, "tuning")
+        for res in ("daily", "hourly"):
+            pairs = pairs_of(res)
+            ids = list(dict.fromkeys([m for pair in pairs for m in pair]))
+            specs = {s.id: s for s in specs_of(ctx, test_name, res)}
+            for tag in ("gauged", "ungauged"):
+                tables = {}
+                for a, b in pairs:
+                    if a not in specs or b not in specs:
+                        continue
+                    ta, tb = paired_tables(ctx, tag, specs[a], specs[b], res, s_seeds)
+                    if ta is None or tb is None or ta.empty or tb.empty:
+                        continue
+                    tables[a], tables[b] = ta, tb
+                    for regime in order:
+                        basins = {b_ for b_, r in ctx.regimes.items() if r == regime}
+                        sa, sb = ta[ta["basin"].isin(basins)], tb[tb["basin"].isin(basins)]
+                        for metric in ctx.metrics:
+                            stats.append({"source": source, "resolution": res, "test": tag, "regime": regime,
+                                          "model": a, "against": b, "metric": metric, **paired(ctx, sa, sb, metric)})
+                for model_id in ids:
+                    if model_id not in tables:
+                        continue
+                    df = tables[model_id]
+                    for regime in order:
+                        sel = df[df["basin"].isin({b_ for b_, r in ctx.regimes.items() if r == regime})]
+                        summary.append({"source": source, "resolution": res, "test": tag, "regime": regime,
+                                        "model": model_id, "n_basins": int(sel["NSE"].notna().sum()),
+                                        "median_NSE": float(np.nanmedian(sel["NSE"])) if len(sel) else np.nan,
+                                        "median_KGE": float(np.nanmedian(sel["KGE"])) if "KGE" in sel and len(sel)
+                                        else np.nan})
+    st = pd.DataFrame(stats)
+    st = _holm_by(st, ["source", "resolution", "test", "metric"])
+    if "p_equiv" in st:
+        st = _holm_by(st, ["source", "resolution", "test", "metric"], "p_equiv", "p_equiv_holm")
+    return {"summary": pd.DataFrame(summary), "stats": st}
+
+
+SEASONS = {"DJF": (12, 1, 2), "MAM": (3, 4, 5), "JJA": (6, 7, 8), "SON": (9, 10, 11)}
+
+
+def seasonal_metrics(ctx: Context, tag: str, spec: S.Spec, res: str, seeds: list) -> pd.DataFrame:
+    """Per basin and season: NSE (against the season's own mean flow) and percent bias of the seed ensemble."""
+    files = {s: f for s, f in ctx.result_files(tag, spec).items() if s in set(seeds)}
+    if not files:
+        return pd.DataFrame()
+    used = sorted(files)
+    cache = ctx.res_dir / "cache" / f"seasonal__{tag}__{spec.safe}__{res}__seeds{'-'.join(map(str, used))}.csv"
+    stamp = max(f.stat().st_mtime for f in files.values())
+    if cache.is_file() and cache.stat().st_mtime >= stamp:
+        return pd.read_csv(cache, dtype={"basin": str})
+    rows = []
+    for basin, (obs, sim, _) in ensemble(ctx, files, res).items():
+        month = obs.index.month
+        for season, months in SEASONS.items():
+            sel = np.isin(month, months) & obs.notna().to_numpy() & sim.notna().to_numpy()
+            o, s = obs.to_numpy(float)[sel], sim.to_numpy(float)[sel]
+            if len(o) < 30 or np.sum((o - o.mean()) ** 2) <= 0:
+                continue
+            rows.append({"basin": basin, "model": spec.id, "tag": tag, "resolution": res, "season": season,
+                         "NSE": float(1 - np.sum((s - o) ** 2) / np.sum((o - o.mean()) ** 2)),
+                         "pbias": float(100 * (s.sum() - o.sum()) / o.sum()) if o.sum() > 0 else np.nan})
+    df = pd.DataFrame(rows)
+    df.to_csv(cache, index=False)
+    return df
+
+
+def seasonal_test(ctx: Context):
+    """Skill by season for the pairs of statistics.regime_comparisons, in every regime and over all basins: is the
+    gain of a persistent model where its memory should matter (e.g. the late snowmelt season, JJA, hourly)?"""
+    t = ctx.cfg["statistics"].get("seasonal")
+    if not t:
+        return {}
+    rows = []
+    regimes = ctx.regimes
+    groups = (["all"] + (ctx.regime_order or sorted(set(regimes.values())))) if regimes else ["all"]
+    for res in ("daily", "hourly"):
+        pairs = comparison_pairs(ctx, res)
+        specs = {s.id: s for s in specs_of(ctx, "main", res)}
+        for tag in [x for x in ("gauged", "ungauged") if x in t.get("basins", ["gauged"])]:
+            for a, b in pairs:
+                if a not in specs or b not in specs:
+                    continue
+                common = set(ctx.result_files(tag, specs[a])) & set(ctx.result_files(tag, specs[b])) \
+                    & set(test_seeds(ctx, "main"))
+                if not common:
+                    continue
+                da = seasonal_metrics(ctx, tag, specs[a], res, sorted(common))
+                db = seasonal_metrics(ctx, tag, specs[b], res, sorted(common))
+                if da.empty or db.empty:
+                    continue
+                m = da.merge(db, on=["basin", "season"], suffixes=("_a", "_b"))
+                for group in groups:
+                    sel = m if group == "all" else m[m["basin"].map(regimes).eq(group)]
+                    for season in SEASONS:
+                        s = sel[sel["season"] == season]
+                        a_df = s[["basin", "NSE_a"]].rename(columns={"NSE_a": "NSE"})
+                        b_df = s[["basin", "NSE_b"]].rename(columns={"NSE_b": "NSE"})
+                        out = paired(ctx, a_df, b_df, "NSE")
+                        rows.append({"resolution": res, "test": tag, "regime": group, "season": season, "model": a,
+                                     "against": b, **out,
+                                     "median_pbias_model": float(np.nanmedian(s["pbias_a"])) if len(s) else np.nan,
+                                     "median_pbias_against": float(np.nanmedian(s["pbias_b"])) if len(s) else np.nan})
+    df = _holm_by(pd.DataFrame(rows), ["resolution", "test", "model", "against"])
+    return {"by_season": df}
+
+
 def basin_groups(ctx: Context, main: dict):
     rows = []
     pb = main.get("per_basin")
     if pb is None or pb.empty:
         return pd.DataFrame()
-    for group, basins in (ctx.cfg.get("basin_groups") or {}).items():
+    groups = dict(ctx.cfg.get("basin_groups") or {})
+    for regime in ctx.regime_order or sorted(set(ctx.regimes.values())):
+        groups[f"regime: {regime}"] = [b for b, r in ctx.regimes.items() if r == regime]
+    for group, basins in groups.items():
         sel = pb[pb["basin"].isin([str(b).zfill(8) for b in basins])]
         for (res, tag, model), g in sel.groupby(["resolution", "tag", "model"]):
             rows.append({"group": group, "resolution": res, "test": tag, "model": model, "n_basins": len(g),
@@ -800,6 +1059,16 @@ def make_all(cfg: dict, out_dir: Path, args=None):
             ctx.notes.append(f"{name}: failed ({type(err).__name__}: {err})")
     res["where"] = where_test(ctx, res.get("main", {}), res.get("depth", {}))
     res["groups"] = basin_groups(ctx, res.get("main", {}))
+    for name, fn in (("tuning", lambda: tuning_test(ctx)), ("regimes", lambda: regime_test(ctx, res.get("tuning", {}))),
+                     ("seasonal", lambda: seasonal_test(ctx))):
+        print(f"  {name} ...", flush=True)
+        try:
+            res[name] = fn()
+        except Exception as err:  # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+            res[name] = {}
+            ctx.notes.append(f"{name}: failed ({type(err).__name__}: {err})")
     try:
         res["sampler"] = sampler_state_age(ctx)
     except Exception as err:  # noqa: BLE001
@@ -877,12 +1146,51 @@ def write_report(ctx: Context, res: dict, figures: list):
                                "peak_gpu_mb"], 4)
     L += ["## 7. Where carrying the state helps", ""]
     wh = res.get("where", {})
-    L += md(wh.get("correlations"), ["resolution", "comparison", "attribute", "spearman_rho", "p", "n"])
+    L += md(wh.get("correlations"), ["resolution", "comparison", "attribute", "spearman_rho", "rho_ci_low",
+                                     "rho_ci_high", "p_holm", "n"])
     L += md(wh.get("signatures"), ["resolution", "model", "metric", "median_abs_error"])
     L += ["EAAI basin groups:", ""] + md(res.get("groups"))
     L += ["## 8. Ordering within an epoch", ""] + md(res.get("ordering", {}).get("trend"), digits=4)
     L += ["## 9. Synthetic basins with known memory", ""] + md(res.get("synthetic", {}).get("summary"))
     L += ["## 10. Missing forcing", ""] + md(res.get("missing", {}).get("summary"))
+    if ctx.regimes:
+        L += ["## 11. Regimes: where the persistent strategies should help (comments 3, 4)", ""]
+        how = ctx.out / "basin_lists" / "subset.txt"
+        if how.is_file():
+            L += ["```", how.read_text().strip(), "```", ""]
+        rg = res.get("regimes", {})
+        L += ["Median NSE by regime (seed ensembles):", ""]
+        L += md(rg.get("summary"), ["source", "resolution", "test", "regime", "model", "median_NSE", "median_KGE",
+                                    "n_basins"])
+        st = rg.get("stats")
+        if st is not None and not st.empty:
+            L += ["Paired comparisons within each regime (NSE; Holm over regimes and pairs; p_equiv_holm: "
+                  "equivalence within the margin of statistics.equivalence_margin):", ""]
+            L += md(st[st["metric"] == "NSE"], ["source", "resolution", "test", "regime", "model", "against",
+                                                "median_diff", "ci_low", "ci_high", "p_holm", "p_equiv_holm",
+                                                "share_better", "n_basins"], 4)
+            L += ["Low and high flows within each regime (FLV, FHV: smaller absolute bias is better):", ""]
+            L += md(st[st["metric"].isin(["FLV", "FHV"]) & (st["source"] == "main")],
+                    ["resolution", "test", "regime", "model", "against", "metric", "median_diff", "p_holm",
+                     "share_better", "n_basins"], 3)
+    tu = res.get("tuning", {})
+    if tu:
+        L += ["## 12. Equal-budget tuning, chosen on the validation period (comment 2)", ""]
+        L += md(tu.get("chosen"), ["resolution", "strategy", "model", "validation_NSE", "n_variants",
+                                   "n_variants_planned"])
+        L += md(tu.get("variants"), ["resolution", "strategy", "model", "lr_factor", "updates", "validation_NSE",
+                                     "test_gauged_NSE", "test_ungauged_NSE", "train_minutes", "chosen"])
+        st = tu.get("stats")
+        if st is not None and not st.empty:
+            L += ["Chosen variants on the test period (paired, NSE):", ""]
+            L += md(st[st["metric"] == "NSE"], ["resolution", "test", "model", "against", "median_diff", "ci_low",
+                                                "ci_high", "p_holm", "p_equiv", "share_better", "n_basins"], 4)
+    se = res.get("seasonal", {}).get("by_season")
+    if se is not None and not se.empty:
+        L += ["## 13. By season (NSE within each season; Holm over regimes and seasons per pair)", ""]
+        L += md(se, ["resolution", "test", "regime", "season", "model", "against", "median_diff", "ci_low",
+                     "ci_high", "p_holm", "share_better", "median_pbias_model", "median_pbias_against",
+                     "n_basins"], 3)
     L += ["## Figures", ""] + [f"![{f.stem}](figures/{f.name})" for f in figures if f.suffix == ".png"] + [""]
     if ctx.notes:
         L += ["## Notes", ""] + [f"- {n}" for n in ctx.notes] + [""]

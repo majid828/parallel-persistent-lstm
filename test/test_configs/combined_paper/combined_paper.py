@@ -120,7 +120,7 @@ def eval_dir(out_dir: Path, tag: str, spec: S.Spec, seed: int) -> Path:
 
 
 def eval_period(details: dict) -> str:
-    return "train" if details["kind"] == "trainperiod" else "test"
+    return {"trainperiod": "train", "validation": "validation"}.get(details["kind"], "test")
 
 
 def eval_result_file(d: Path, details: dict) -> Path:
@@ -450,6 +450,7 @@ def derived_updates(trained: Path, details: dict, cfg: dict, out_dir: Path, targ
     continuous<W> an FSSTS model run forward as one continuous state (as NextGen runs an LSTM), W steps of warm-up
     impulse      as ungauged, with the precipitation of one water year multiplied by a factor
     trainperiod  the training basins in the training period (per-year errors)
+    validation   the training basins in the validation period (choosing the tuning variants; never the test period)
     """
     from neuralhydrology.utils.config import Config
     c = Config(trained / "config.yml")
@@ -497,6 +498,9 @@ def derived_updates(trained: Path, details: dict, cfg: dict, out_dir: Path, targ
                    "non_overlapping_sequences": True, "eval_warmup_steps": S.ceil_to(w, le),
                    "eval_warmup_from_preceding_period": w > 0, "batch_size": 64,
                    "persistent_gap_handling": cfg["model"].get("persistent_gap_handling", "carry")})
+    elif kind == "validation":
+        # the training basins in the validation period, every basin (training validates a random subset only)
+        up.update({"validate_n_random_basins": len(S.read_basins(train_file)) + 1})
     elif kind not in ("ungauged", "impulse", "trainperiod"):
         raise ValueError(f"unknown evaluation kind {kind}")
     return up
@@ -557,7 +561,7 @@ def common_args(parser):
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--data-dir", type=Path, help="overrides data.data_dir of the config file")
     parser.add_argument("--priority", type=int, help="only tests of this priority or lower (1 = essential)")
-    parser.add_argument("--tests", nargs="+", choices=S.TEST_KINDS)
+    parser.add_argument("--tests", nargs="+", choices=S.ALL_KINDS)
     parser.add_argument("--resolutions", nargs="+", choices=["daily", "hourly"])
     parser.add_argument("--smoke-test", action="store_true", help="tiny settings on the repository's test data")
 
@@ -612,8 +616,10 @@ def cmd_plan(args):
     if (S.basin_files(out_dir)[0]).is_file() or args.draw_basins:
         train, held = S.set_basins(cfg, out_dir)
     else:
-        train, held = ["?"] * (516 - int(cfg["data"]["n_ungauged_basins"])), ["?"] * int(cfg["data"]["n_ungauged_basins"])
-        print("(basins not drawn yet: assuming 516 basins; 'run' draws them, or add --draw-basins)")
+        n_train, n_held = S.planned_basin_counts(cfg)
+        train, held = ["?"] * n_train, ["?"] * n_held
+        print(f"(basins not drawn yet: assuming {n_train} training and {n_held} held-out basins; 'run' draws them, or "
+              f"add --draw-basins)")
     plan = S.build_plan(cfg, args.priority, args.tests, args.resolutions)
     print_plan(plan, cfg, len(train), len(held))
 

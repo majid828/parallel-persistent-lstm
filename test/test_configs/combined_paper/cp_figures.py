@@ -126,7 +126,8 @@ def make_figures(ctx, res: dict) -> list:
     apply_style()
     figures = []
     for fn in (fig_state_age_samplers, fig_main_cdf, fig_depth_carry, fig_staleness, fig_memory, fig_train_deploy,
-               fig_cost, fig_where, fig_synthetic, fig_ordering, fig_seeds, fig_hydrographs, fig_missing):
+               fig_cost, fig_where, fig_synthetic, fig_ordering, fig_seeds, fig_hydrographs, fig_missing,
+               fig_regime_map, fig_regime_gains, fig_seasonal_gains, fig_accuracy_vs_cost, fig_tuning):
         try:
             figures += fn(ctx, res) or []
         except Exception as err:  # noqa: BLE001 - one figure must not stop the others
@@ -399,13 +400,15 @@ def fig_staleness(ctx, res):
 def short(model_id: str) -> str:
     s = S.parse_model(model_id)
     unit = "d" if s.resolution == "daily" else "h"
+    extra = (f", LR ×{s.lr_x}" if s.lr_x > 1 else "") + (f", LR ÷{s.lr_d}" if s.lr_d > 1 else "") \
+        + (f", ≥{s.upd}k updates" if s.upd else "")
     if s.strategy == "homogeneous":
-        return f"Homogeneous, {s.length} {unit} × {s.batch}" + (", no carry" if s.nocarry else "")
+        return f"Homogeneous, {s.length} {unit} × {s.batch}" + (", no carry" if s.nocarry else "") + extra
     if s.strategy == "parallel":
         txt = f"Parallel, {s.length} {unit}, {'all basins' if s.n_basins is None else f'{s.n_basins} basins'}/batch"
-        return txt + (f", burn-in {s.burn_in}" if s.burn_in else "") + (", no carry" if s.nocarry else "")
+        return txt + (f", burn-in {s.burn_in}" if s.burn_in else "") + (", no carry" if s.nocarry else "") + extra
     if s.strategy == "fssts":
-        return f"FSSTS-LSTM, {s.length} {unit} window"
+        return f"FSSTS-LSTM, {s.length} {unit} window" + extra
     return S.describe(s)
 
 
@@ -825,3 +828,226 @@ def fig_missing(ctx, res):
     panel(ax, "", "Missing forcing: carry (blue) vs reset (red)")
     fig.tight_layout()
     return save(fig, ctx, "figS3_missing_forcing")
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Regime studies
+# ----------------------------------------------------------------------------------------------------------------------
+REGIME_COLORS = ["#0072B2", "#E69F00", "#009E73", "#CC79A7", "#D55E00", "#56B4E9", "#6E6E6E", "#F0E442"]
+REGIME_MARKERS = ["o", "s", "^", "D", "v", "P", "X", "*"]
+
+
+def _regime_order(ctx):
+    return ctx.regime_order or sorted(set(ctx.regimes.values()))
+
+
+def fig_regime_map(ctx, res):
+    """Where the basins of a regime study are (gauge coordinates from CAMELS), coloured by regime."""
+    import matplotlib.pyplot as plt
+    f = ctx.out / "basin_lists" / "regimes.csv"
+    if not ctx.regimes or not f.is_file():
+        return []
+    df = pd.read_csv(f, dtype={"basin": str})
+    if not {"gauge_lat", "gauge_lon"} <= set(df.columns):
+        return []
+    fig, ax = plt.subplots(figsize=(7.2, 3.6))
+    pool = df[df["role"] == "not drawn"]
+    ax.scatter(pool["gauge_lon"], pool["gauge_lat"], s=5, color="#D0D0D0", lw=0, label="not drawn", zorder=1)
+    for i, regime in enumerate(_regime_order(ctx)):
+        for role, filled in (("train", True), ("ungauged", False)):
+            g = df[(df["regime"] == regime) & (df["role"] == role)]
+            if g.empty:
+                continue
+            c = REGIME_COLORS[i % len(REGIME_COLORS)]
+            ax.scatter(g["gauge_lon"], g["gauge_lat"], s=18, marker=REGIME_MARKERS[i % len(REGIME_MARKERS)],
+                       facecolor=c if filled else "white", edgecolor=c, lw=0.9, zorder=3,
+                       label=f"{regime.replace('_', ' ')} ({'training' if filled else 'held out'}, n = {len(g)})")
+    ax.set_xlabel("Longitude (°E)")
+    ax.set_ylabel("Latitude (°N)")
+    ax.set_aspect(1.25)
+    ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1.0), fontsize=6.5)
+    panel(ax, "a", "Basins of the regime study: regimes from training-period data only")
+    return save(fig, ctx, "fig11_regime_map")
+
+
+def fig_regime_gains(ctx, res):
+    """Median paired NSE difference (95 % bootstrap interval) of each comparison within each regime."""
+    import matplotlib.pyplot as plt
+    st = res.get("regimes", {}).get("stats")
+    if st is None or st.empty:
+        return []
+    st = st[(st["metric"] == "NSE") & (st["source"] == "main")]
+    panels = [(r, t) for r in ("daily", "hourly") for t in ("gauged", "ungauged")
+              if not st[(st["resolution"] == r) & (st["test"] == t)].empty]
+    if not panels:
+        return []
+    order = _regime_order(ctx)
+    margin = ctx.cfg["statistics"].get("equivalence_margin")
+    ncol = 2
+    nrow = int(np.ceil(len(panels) / ncol))
+    fig, axes = plt.subplots(nrow, ncol, figsize=(7.2, 2.3 * nrow + 0.5), squeeze=False)
+    letters = iter("abcdefgh")
+    for ax, (r, t) in zip(axes.ravel(), panels):
+        sub = st[(st["resolution"] == r) & (st["test"] == t)]
+        pairs = list(dict.fromkeys(zip(sub["model"], sub["against"])))
+        off = np.linspace(-0.22, 0.22, len(pairs)) if len(pairs) > 1 else [0.0]
+        if margin:
+            ax.axvspan(-float(margin), float(margin), color="#EFEFEF", zorder=0, lw=0)
+        ax.axvline(0, color="#777777", lw=0.6)
+        for k, (a, b) in enumerate(pairs):
+            st_a = style_of(a)
+            g = sub[(sub["model"] == a) & (sub["against"] == b)].set_index("regime").reindex(order)
+            y = np.arange(len(order)) + off[k]
+            sig = (g["p_holm"] < 0.05).to_numpy()
+            ax.hlines(y, g["ci_low"], g["ci_high"], color=st_a["color"], lw=1.1)
+            ax.scatter(g["median_diff"], y, marker=st_a["marker"], s=22, zorder=3, edgecolor=st_a["color"],
+                       facecolor=[st_a["color"] if s else "white" for s in sig], lw=1.0,
+                       label=f"{short(a)} minus {short(b)}")
+        ax.set_yticks(np.arange(len(order)))
+        ns = sub.groupby("regime")["n_basins"].max().reindex(order)
+        ax.set_yticklabels([f"{o.replace('_', ' ')} (n = {int(n) if np.isfinite(n) else 0})" for o, n in
+                            zip(order, ns.to_numpy(float))])
+        ax.invert_yaxis()
+        ax.set_xlabel("ΔNSE (median over basins, 95 % CI)")
+        light_grid(ax, "x")
+        panel(ax, next(letters), f"{RES_LABEL[r]}, {TEST_LABEL[t]}")
+    for ax in axes.ravel()[len(panels):]:
+        ax.set_visible(False)
+    extra = []
+    if margin:
+        from matplotlib.patches import Patch
+        extra.append((Patch(color="#EFEFEF"), f"equivalence margin (±{margin:g})"))
+    fig.tight_layout(rect=(0, 0, 1, 0.9), w_pad=2.0, h_pad=2.0)
+    shared_legend(fig, axes, ncol=3, extra=extra, top=1.0)
+    fig.text(0.5, 0.905, "filled: Holm-corrected Wilcoxon p < 0.05; open: not significant", ha="center", fontsize=6.5,
+             color=GREY)
+    return save(fig, ctx, "fig12_regime_gains")
+
+
+def fig_seasonal_gains(ctx, res):
+    """Median paired NSE difference by season (columns) and regime (rows), for the first comparison of each
+    resolution: is a persistent model's gain where its memory should matter?"""
+    import matplotlib.pyplot as plt
+    se = res.get("seasonal", {}).get("by_season")
+    if se is None or se.empty:
+        return []
+    se = se[se["test"] == "gauged"]
+    cols = [r for r in ("daily", "hourly") if not se[se["resolution"] == r].empty]
+    if not cols:
+        return []
+    fig, axes = plt.subplots(1, len(cols), figsize=(7.2, 0.42 * len(set(se["regime"])) + 1.6), squeeze=False,
+                             sharey=True)
+    seasons = ["DJF", "MAM", "JJA", "SON"]
+    vmax = float(np.nanmax(np.abs(se["median_diff"]))) if np.isfinite(se["median_diff"]).any() else 0.1
+    vmax = max(0.02, min(0.3, vmax))
+    letters = iter("abcd")
+    im = None
+    for ax, r in zip(axes[0], cols):
+        sub = se[se["resolution"] == r]
+        a, b = next(iter(zip(sub["model"], sub["against"])))
+        sub = sub[(sub["model"] == a) & (sub["against"] == b)]
+        rows = [g for g in (["all"] + _regime_order(ctx) if ctx.regimes else ["all"]) if g in set(sub["regime"])]
+        grid = sub.pivot_table(index="regime", columns="season", values="median_diff").reindex(index=rows,
+                                                                                               columns=seasons)
+        sig = sub.pivot_table(index="regime", columns="season", values="p_holm").reindex(index=rows, columns=seasons)
+        im = ax.imshow(grid.to_numpy(float), cmap="PuOr", vmin=-vmax, vmax=vmax, aspect="auto")
+        for i in range(len(rows)):
+            for j in range(len(seasons)):
+                v, p = grid.iat[i, j], sig.iat[i, j]
+                if np.isfinite(v):
+                    ax.text(j, i, f"{v:+.2f}{'*' if np.isfinite(p) and p < 0.05 else ''}", ha="center",
+                            va="center", fontsize=6.5, color="white" if abs(v) > 0.6 * vmax else "#111111")
+        ax.set_xticks(range(len(seasons)))
+        ax.set_xticklabels(seasons)
+        ax.set_yticks(range(len(rows)))
+        if ax is axes[0][0]:
+            ax.set_yticklabels([x.replace("_", " ") for x in rows])
+        for s in ax.spines.values():
+            s.set_visible(False)
+        ax.tick_params(length=0)
+        panel(ax, next(letters))
+        ax.set_title(f"{RES_LABEL[r]}: {short(a)}\nminus {short(b)}", fontsize=7, loc="left", pad=5)
+    fig.subplots_adjust(wspace=0.08, top=0.8)
+    cb = fig.colorbar(im, ax=list(axes[0]), shrink=0.85, pad=0.02)
+    cb.set_label("ΔNSE within the season (median over gauged basins)", fontsize=7)
+    fig.text(0.01, -0.02, "* Holm-corrected Wilcoxon p < 0.05 (over regimes and seasons of the panel)", fontsize=6.5,
+             color=GREY)
+    return save(fig, ctx, "fig13_seasonal_gains")
+
+
+def fig_accuracy_vs_cost(ctx, res):
+    """Median test NSE (gauged basins) against training time of every trained model: the accuracy-cost frontier."""
+    import matplotlib.pyplot as plt
+    pts = []
+    m = res.get("main", {}).get("summary")
+    if m is not None and not m.empty:
+        g = m[m["test"] == "gauged"]
+        pts += [(r.resolution, r.model, r.NSE_median, r.train_minutes, "main") for r in g.itertuples()]
+    d = res.get("depth", {}).get("summary")
+    if d is not None and not d.empty:
+        g = d[d["test"] == "gauged"]
+        pts += [(r.resolution, r.model, r.median, r.train_minutes, "depth") for r in g.itertuples()]
+    tv = res.get("tuning", {}).get("variants")
+    if tv is not None and not tv.empty:
+        pts += [(r.resolution, r.model, r.test_gauged_NSE, r.train_minutes, "tuning") for r in tv.itertuples()]
+    df = pd.DataFrame(pts, columns=["resolution", "model", "NSE", "minutes", "source"]).dropna()
+    df = df[df["minutes"] > 0].drop_duplicates(["resolution", "model"])
+    if df.empty:
+        return []
+    cols = [r for r in ("daily", "hourly") if r in set(df["resolution"])]
+    fig, axes = plt.subplots(1, len(cols), figsize=(7.2, 3.0), squeeze=False)
+    letters = iter("ab")
+    for ax, r in zip(axes[0], cols):
+        sub = df[df["resolution"] == r].sort_values("minutes")
+        for row in sub.itertuples():
+            kw = line_kw(row.model)
+            ax.scatter(row.minutes, row.NSE, marker=kw["marker"], s=26, edgecolor=kw["color"],
+                       facecolor=kw.get("mfc", kw["color"]), lw=1.0, zorder=3, label=kw["label"])
+            if row.source == "main":
+                ax.annotate(short(row.model), (row.minutes, row.NSE), textcoords="offset points", xytext=(4, 3),
+                            fontsize=6)
+        best = -np.inf
+        frontier = []
+        for row in sub.itertuples():                      # cheapest model at each accuracy level
+            if row.NSE > best:
+                best = row.NSE
+                frontier.append((row.minutes, row.NSE))
+        if len(frontier) > 1:
+            fx, fy = zip(*frontier)
+            ax.step(fx, fy, where="post", color="#999999", lw=0.8, zorder=1, label="accuracy–cost frontier")
+        ax.set_xscale("log")
+        plain_log(ax)
+        ax.set_xlabel("Training time per run (min, median over seeds)")
+        ax.set_ylabel("Median NSE, gauged basins")
+        light_grid(ax, "both")
+        panel(ax, next(letters), f"{RES_LABEL[r]}: every trained model (n = {len(sub)})")
+    fig.tight_layout(rect=(0, 0, 1, 0.86), w_pad=2.0)
+    shared_legend(fig, axes, ncol=4)
+    return save(fig, ctx, "fig14_accuracy_vs_cost")
+
+
+def fig_tuning(ctx, res):
+    """Validation NSE of every tuning variant, grouped by strategy; the chosen variant (best on validation) filled."""
+    import matplotlib.pyplot as plt
+    tv = res.get("tuning", {}).get("variants")
+    if tv is None or tv.empty:
+        return []
+    cols = [r for r in ("daily", "hourly") if r in set(tv["resolution"])]
+    fig, axes = plt.subplots(1, len(cols), figsize=(7.2 if len(cols) > 1 else 4.2, 0.28 * len(tv) / len(cols) + 1.4),
+                             squeeze=False)
+    letters = iter("ab")
+    for ax, r in zip(axes[0], cols):
+        sub = tv[tv["resolution"] == r].sort_values(["strategy", "validation_NSE"])
+        y = np.arange(len(sub))
+        for yi, row in zip(y, sub.itertuples()):
+            kw = line_kw(row.model)
+            ax.scatter(row.validation_NSE, yi, marker=kw["marker"], s=28, edgecolor=kw["color"],
+                       facecolor=kw["color"] if row.chosen else "white", lw=1.0, zorder=3)
+            ax.scatter(row.test_gauged_NSE, yi, marker="|", s=40, color="#555555", zorder=2)
+        ax.set_yticks(y)
+        ax.set_yticklabels([short(m) for m in sub["model"]], fontsize=6.5)
+        ax.set_xlabel("Median NSE (markers: validation period; bars: test period)")
+        light_grid(ax, "x")
+        panel(ax, next(letters), f"{RES_LABEL[r]}: tuning variants (filled = chosen on validation)")
+    fig.tight_layout()
+    return save(fig, ctx, "fig15_tuning")

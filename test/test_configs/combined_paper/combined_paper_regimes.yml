@@ -1,0 +1,280 @@
+# ======================================================================================================================
+# REGIME STUDY of the combined paper: where do persistent-state training strategies beat window training?
+#
+#     Persistent-state training of LSTM rainfall-runoff models -- the homogeneous and the parallel strategy
+#
+# Same runner, data, split, model settings and statistics as combined_paper.yml; what is new here:
+#   - Basins chosen by HYDROLOGICAL REGIME, defined before any model is trained and from TRAINING-PERIOD data only
+#     (data.regimes): long-memory (storage-dominated), snow, dry, intermediate and flashy (the negative control:
+#     short memory, where carrying a state should not help), plus the EAAI manuscript's nonstationary and Pacific-
+#     Northwest snow basins (the two groups of reviewer comment 3). memory_days = e-folding time of the autocorrelation
+#     of standardised daily discharge anomalies, 1990-2003: the residence time of a linear reservoir.
+#   - Matched lengths in the main comparison (segment = FSSTS-LSTM input window, 1 segment per batch), 5 seeds.
+#   - Equal-budget tuning (tests.tuning): 4 variants per strategy (learning rate, update budget, basins or segments
+#     per batch), each strategy's best chosen on the VALIDATION period; the test period only reports the choice.
+#   - Every comparison also within each regime and by season, with Holm's correction, an equivalence test (TOST,
+#     margin 0.02 NSE) for "no difference", and the gain against memory_days (dose-response).
+#   - Synthetic basins with known residence times beyond the 365-day window, and models deep enough to learn them.
+#
+#   cd <repository> && export PYTHONPATH=$PWD
+#   C=test/test_configs/combined_paper/combined_paper_regimes.yml
+#   python test/test_configs/combined_paper/combined_paper.py plan    --config $C --out-dir ~/combined_paper_regimes --draw-basins
+#   python test/test_configs/combined_paper/combined_paper.py run     --config $C --out-dir ~/combined_paper_regimes --gpus 0 1
+#   python test/test_configs/combined_paper/combined_paper.py results --config $C --out-dir ~/combined_paper_regimes
+#
+# Reviewer comments (EAAI-26-17830, Reviewer #2) and the tests that answer them: see 'answers' in every test below and
+# the README section "The regime study".
+#
+# Model names: see combined_paper.yml. New options: +lrxK / +lrdK (learning-rate schedule x K or / K), +updK (at least
+# K thousand optimizer updates; persistent models), used by the tuning test.
+# ======================================================================================================================
+
+data:
+  data_dir: /mnt/disk1/CAMELS_US     # CAMELS-US: camels_attributes_v2.0/ and hourly/usgs-streamflow-nldas_hourly.nc
+  basin_file: null                   # null: every basin of the hourly NetCDF file that has all static attributes
+  basin_lists_from: null
+  # Every eligible basin goes to the FIRST group it meets (mutually exclusive, in this order). Bounds: [low, high],
+  # inclusive, null = open; a number, or pNN = the NN-th percentile over all eligible basins. From each group,
+  # 'basins' are drawn spread evenly over stratify_by (one random basin per equal-sized stratum), 'ungauged' of them
+  # held out for the ungauged test. basin_lists/regimes.csv lists every eligible basin with its group and attributes.
+  regimes:
+    stratify_by: memory_days
+    groups:
+      - name: eaai_nonstationary     # comment 3: where FSSTS-LSTM beat the persistent LSTM in the EAAI manuscript
+        members: ["02096846", "04063700", "09065500", "04057510", "09066200", "08014500", "12082500", "12013500",
+                  "12189500", "14185000", "12035000", "13331500"]
+        basins: 12
+        ungauged: 0
+      - name: eaai_snow_pnw          # comment 3: where both were nearly identical (Pacific Northwest snow basins)
+        members: ["12040500", "12054000", "12056500", "12073500", "14138900", "14141500", "14154500"]
+        basins: 7
+        ungauged: 0
+      - name: long_memory            # storage-dominated: the top fifth of discharge memory (groundwater, lakes,
+        where: {memory_days: [p80, null]}    #   deep soils, snow + groundwater); the regime persistence should help
+        basins: 40
+        ungauged: 8
+      - name: snow                   # seasonal memory: >= 30 % of precipitation as snow (accumulation to melt
+        where: {frac_snow: [0.3, null]}      #   spans 6-9 months, longer than the 180-day hourly FSSTS window)
+        basins: 40
+        ungauged: 8
+      - name: dry                    # water-limited (PET >= P): long soil-moisture deficits, intermittent flow
+        where: {aridity: [1.0, null]}
+        basins: 40
+        ungauged: 8
+      - name: flashy                 # NEGATIVE CONTROL: the shortest fifth of discharge memory, little snow
+        where: {memory_days: [null, p20], frac_snow: [null, 0.15]}
+        basins: 40
+        ungauged: 8
+      - name: intermediate           # every other basin: fills the middle of the memory range (dose-response)
+        basins: 40
+        ungauged: 8
+
+periods:
+  train: [01/10/1990, 30/09/2003]
+  validation: [01/10/2003, 30/09/2008]
+  test: [01/10/2008, 30/09/2018]
+
+seeds: [111, 222, 333, 444, 555]     # main comparison: all 5; every other test: the first 3 ('seeds: 3')
+
+model:
+  dataset: hourly_camels_us
+  forcings: [nldas_hourly]
+  dynamic_inputs: [convective_fraction, longwave_radiation, potential_energy, potential_evaporation, pressure,
+                   shortwave_radiation, specific_humidity, temperature, total_precipitation, wind_u, wind_v]
+  target_variables: [qobs_mm_per_hour]
+  static_attributes: [p_mean, pet_mean, p_seasonality, frac_snow, aridity, high_prec_freq, high_prec_dur,
+                      low_prec_freq, low_prec_dur, elev_mean, slope_mean, area_gages2, frac_forest, lai_max, lai_diff,
+                      gvf_max, gvf_diff, soil_depth_pelletier, soil_depth_statsgo, soil_porosity, soil_conductivity,
+                      max_water_content, sand_frac, silt_frac, clay_frac, carbonate_rocks_frac, geol_permeability]
+  hidden_size: 256
+  output_dropout: 0.4
+  initial_forget_bias: 3
+  head: regression
+  output_activation: linear
+  loss: MSE
+  optimizer: Adam
+  clip_gradient_norm: 1
+  nan_handling_method: masked  # no effect (not a NeuralHydrology method); kept as in the earlier runs
+  epochs: 30
+  learning_rate: {0: 1.0e-3, 12: 1.0e-4, 15: 7.0e-5}   # by epoch; scaled with the epochs when min_updates raises them
+  min_updates: 3000            # a persistent model with fewer optimizer updates in 30 epochs trains for more epochs
+  fssts_batch_size: 256        # samples per batch of FSSTS-LSTM and MTS-LSTM
+  persistent_gap_handling: carry
+  validate_every: 3
+  validate_n_random_basins: 10
+  num_workers: 8
+  metrics: [NSE, KGE]
+
+resolutions:
+  daily: {freq: 1D, warmup: 365}
+  hourly: {freq: 1h, warmup: 8760}
+
+# Matched lengths: segment of every persistent model = FSSTS-LSTM input window (365 d, 4320 h), 1 segment per batch.
+# Identical inputs, attributes, size, loss, optimizer and schedule; only the training strategy differs.
+main_models:
+  daily: [fssts-d365, mts, homog-d365x1, par-d365-all]
+  hourly: [fssts-h4320, mts, homog-h4320x1, par-h4320-all]
+
+tests:
+  main:
+    priority: 1
+    answers: "Comments 2, 3, 5: both strategies against FSSTS-LSTM and MTS-LSTM, identical settings, 5 seeds"
+    models: main_models
+    evaluate: [gauged, ungauged]
+
+  tuning:
+    priority: 1
+    answers: "Comment 2: each strategy at its best for the same tuning budget (4 variants), chosen on validation"
+    seeds: 3
+    # 4 variants per strategy: learning rate x1/3, x1, x3 and one budget knob of the strategy itself
+    models:
+      daily:
+        - fssts-d365+lrd10
+        - fssts-d365+lrd3
+        - fssts-d365
+        - fssts-d365+lrx3
+        - homog-d365x1+lrd3
+        - homog-d365x1
+        - homog-d365x1+lrx3
+        - homog-d365x4               # 4 segments per batch: gradient depth 4 years
+        - par-d365-all
+        - par-d365-all+lrx3          # every basin per batch = a very large batch: a larger learning rate may suit it
+        - par-d365-all+upd10         # 10 000 updates instead of 3 000
+        - par-d365-32                # 32 basins per batch: 5 x more updates per epoch
+    evaluate: [ungauged]
+
+  depth_and_carry:
+    priority: 1
+    answers: "Comments 2, 4: state carried vs reset at several truncation lengths; how long a window FSSTS needs"
+    seeds: 3
+    models:
+      daily:
+        - "par-d{30,90,365}-all"
+        - "par-d{30,90,365}-all+nocarry"
+        - "homog-d{30,365}x4"                      # homogeneous: gradient depth = 4 segments (120 d, 4 years)
+        - "homog-d{30,365}x4+nocarry"
+        - homog-d365x1+nocarry
+        - "fssts-d{90,730,1460}"                   # FSSTS-LSTM: 3 months, 2 and 4 years of context (365: main)
+      hourly:
+        - "par-h{24,288,4320}-all"
+        - "par-h{24,288,4320}-all+nocarry"
+        - homog-h4320x1+nocarry
+        - fssts-h720                               # 30 days (4320 h = 180 days: main)
+    evaluate: [gauged, ungauged]
+
+  state_age:
+    priority: 1
+    answers: "Comment 5: staleness of reused states and its effect on stability and accuracy"
+    seeds: 3
+    diagnostics: {probes_per_epoch: 20, n_basins: 8}
+    sampler_basins: [train, 413]
+    models:
+      daily:
+        - homog-d365x1+diag                        # state age ~ number of training basins (~180)
+        - par-d365-all+diag                        # state age 1
+        - par-d365-8+diag                          # state age ~ 180 / 8
+        - par-d365-8+burn1+diag                    # burn-in at the stalest parallel setting
+      hourly:
+        - homog-h4320x1+diag
+        - par-h4320-all+diag
+    evaluate: [gauged, ungauged]
+
+  memory_horizon:
+    priority: 1
+    answers: "Comment 4: how much past information each model uses (evaluation only)"
+    seeds: 3
+    models: {daily: [par-d365-all, homog-d365x1, fssts-d365], hourly: [par-h4320-all, homog-h4320x1, fssts-h4320]}
+    basins: ungauged
+    context: {daily: [30, 90, 365, 730, 1460], hourly: [168, 720, 4320, 8760]}
+    warmup: {daily: [0, 30, 90, 365, 1095], hourly: [0, 168, 720, 8760]}
+    impulse: {factor: 0.5, water_year: 2009}
+
+  train_deploy:
+    priority: 1
+    answers: "Comment 3 (practical value): NextGen runs the LSTM state forward; models trained with windows are not"
+    seeds: 3
+    models: {daily: [fssts-d365, homog-d365x1, par-d365-all], hourly: [fssts-h4320, homog-h4320x1, par-h4320-all]}
+    basins: ungauged
+    modes: [windowed, continuous_warm, continuous_cold]
+
+  cost:
+    priority: 1
+    answers: "Comment 3: training time, GPU memory, time to accuracy, scaling with basins and resolution"
+    microbenchmark:
+      repeats: 20
+      epoch_basins: 413
+      cases:
+        - {name: "FSSTS daily, 365 d", strategy: fssts, resolution: daily, batch: 256, steps: 365}
+        - {name: "FSSTS daily, 1460 d", strategy: fssts, resolution: daily, batch: 256, steps: 1460}
+        - {name: "FSSTS hourly, 4320 h", strategy: fssts, resolution: hourly, batch: 256, steps: 4320}
+        - {name: "FSSTS hourly, 8760 h", strategy: fssts, resolution: hourly, batch: 256, steps: 8760}
+        - {name: "FSSTS 15-min, 1 year", strategy: fssts, resolution: 15min, batch: 256, steps: 35040}
+        - {name: "Homogeneous daily, 365 d x 1", strategy: homogeneous, resolution: daily, batch: 1, steps: 365}
+        - {name: "Homogeneous daily, 365 d x 4", strategy: homogeneous, resolution: daily, batch: 1, steps: 1460}
+        - {name: "Homogeneous hourly, 4320 h x 1", strategy: homogeneous, resolution: hourly, batch: 1, steps: 4320}
+        - {name: "Homogeneous 15-min, 1152 x 8", strategy: homogeneous, resolution: 15min, batch: 1, steps: 9216}
+        - {name: "Parallel daily, 365 d, 413 basins", strategy: parallel, resolution: daily, batch: 413, steps: 365}
+        - {name: "Parallel hourly, 4320 h, 413 basins", strategy: parallel, resolution: hourly, batch: 413,
+           steps: 4320}
+        - {name: "Parallel 15-min, 1152 (12 d), 413 basins", strategy: parallel, resolution: 15min, batch: 413,
+           steps: 1152}
+    scaling:
+      basins: [10, 40, all]
+      models: [fssts-d365, homog-d365x1, par-d365-all]
+      updates: 200
+
+  where_it_helps:
+    priority: 1
+    answers: "Comment 4: does the gain grow with catchment memory (dose-response over every gauged basin)?"
+    basins: gauged
+    attributes: [memory_days, acf_365, baseflow_index, frac_snow, aridity, p_seasonality, high_prec_freq,
+                 geol_permeability, area_gages2]
+    comparisons:
+      daily: [[par-d365-all, fssts-d365], [homog-d365x1, fssts-d365], [par-d365-all, par-d365-all+nocarry]]
+      hourly: [[par-h4320-all, fssts-h4320], [homog-h4320x1, fssts-h4320], [par-h4320-all, mts]]
+    signatures: [FHV, FLV, Peak-Timing, Alpha-NSE, Beta-KGE]
+
+  ordering_bias:
+    priority: 2
+    answers: "Persistent training runs forward in time within an epoch: are the last training years fitted best?"
+    seeds: 3
+    models: {daily: [fssts-d365, homog-d365x1, par-d365-all]}
+    basins: gauged
+
+  synthetic_memory:
+    priority: 1
+    answers: "Comment 4: KNOWN residence times beyond the 365-day window: who recovers them, does the state store them?"
+    residence_times: [30, 90, 365, 900, 1800]
+    basins_per_group: 16
+    models: [fssts-d365, par-d365-all, par-d365-all+nocarry, homog-d365x4]   # homog x4: gradient depth 1460 d
+    seeds: 3
+    hidden_size: 32
+    epochs: 20
+    device: cpu
+
+  missing_forcing:
+    priority: 2
+    answers: "Robustness to gaps in the forcing (carry vs reset); runs test_configs/persistent_gap_experiment.py"
+    seeds: [1, 2, 3]
+
+statistics:
+  reference: {daily: par-d365-all, hourly: par-h4320-all}
+  # pairs compared within each regime and season (model, against)
+  regime_comparisons:
+    daily: [[par-d365-all, fssts-d365], [homog-d365x1, fssts-d365], [par-d365-all, homog-d365x1]]
+    hourly: [[par-h4320-all, fssts-h4320], [homog-h4320x1, fssts-h4320], [par-h4320-all, mts]]
+  equivalence_margin: 0.02     # NSE: |median difference| < 0.02 counts as no practical difference (TOST)
+  seasonal: {basins: [gauged]}
+  n_bootstrap: 2000
+  confidence: 0.95
+  metrics: [NSE, KGE, Pearson-r, Alpha-NSE, Beta-KGE, FHV, FLV, Peak-Timing]
+
+basin_groups: {}               # the regimes (above) are reported as groups
+
+figures:
+  formats: [png, pdf]
+  dpi: 400
+  width: 7.2
+
+cost_model: {fixed_minutes: 4.0, per_million_samples: 0.4, per_thousand_updates: 0.08, per_million_update_steps: 0.19,
+             per_million_sample_steps: 0.003}
