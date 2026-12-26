@@ -617,7 +617,8 @@ def fig_cost(ctx, res):
                                                                "parallel": "Parallel"}[s_])
                            for s_, col in strat_col.items()], fontsize=6.3, loc="upper left")
         light_grid(ax)
-        panel(ax, "c", "Epoch cost by resolution (timed updates × updates/epoch)")
+        n_ep = int(mb["epoch_basins"].iloc[0]) if "epoch_basins" in mb.columns else ctx.n_train
+        panel(ax, "c", f"Epoch cost by resolution, {n_ep} training basins (timed updates × updates/epoch)")
     else:
         ax.set_visible(False)
     ax = axes[1, 1]
@@ -672,10 +673,12 @@ def fig_where(ctx, res):
             if j == 0:
                 ax.set_ylabel("ΔNSE per basin")
             light_grid(ax)
-            a_id, b_id = comp.split(" vs ")
-            title = f"{short(a_id)}  minus  {short(b_id)}" if j == 0 else None
-            panel(ax, next(letters), title)
-    fig.tight_layout(w_pad=1.8, h_pad=2.0)
+            panel(ax, next(letters))
+    fig.tight_layout(w_pad=1.8, h_pad=3.0, rect=(0, 0, 1, 0.96))
+    for i, comp in enumerate(comps):          # each row's comparison as a heading above the row
+        a_id, b_id = comp.split(" vs ")
+        top = max(a.get_position().y1 for a in axes[i])
+        fig.text(0.5, top + 0.035, f"{short(a_id)}  minus  {short(b_id)}", ha="center", va="bottom", fontsize=8)
     return save(fig, ctx, "fig08_where_carrying_helps")
 
 
