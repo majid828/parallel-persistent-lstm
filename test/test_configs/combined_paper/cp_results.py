@@ -542,7 +542,22 @@ def cost_test(ctx: Context):
     out = {}
     mb = ctx.out / "cost" / "microbenchmark" / "microbenchmark.csv"
     if mb.is_file():
-        out["microbenchmark"] = pd.read_csv(mb)
+        df = pd.read_csv(mb)
+        # epoch cost of every case for the same number of training basins (microbenchmark.epoch_basins, default:
+        # this study's): timed seconds per update x updates per epoch at that basin count
+        from cp_special import updates_per_epoch_case
+        cfg_mb = ctx.cfg["tests"]["cost"]["microbenchmark"]
+        n_epoch = int(cfg_mb.get("epoch_basins") or ctx.n_train)
+        cases = {c["name"]: c for c in cfg_mb["cases"]}
+        upd = []
+        for _, r in df.iterrows():
+            c = cases.get(r["name"])
+            rows = (n_epoch if c["batch"] == "all" else int(c["batch"])) if c else int(r["rows"])
+            upd.append(updates_per_epoch_case(c, ctx.cfg, n_epoch, rows) if c else r["updates_per_epoch"])
+        df["epoch_basins"] = n_epoch
+        df["updates_per_epoch"] = upd
+        df["minutes_per_epoch"] = df["seconds_per_update"] * df["updates_per_epoch"] / 60
+        out["microbenchmark"] = df
     rows = []
     for f in sorted((ctx.out / "cost" / "scaling").glob("*/done.json")):
         rows.append(json.loads(f.read_text()))

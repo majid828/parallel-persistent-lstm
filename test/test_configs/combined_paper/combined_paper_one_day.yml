@@ -139,6 +139,7 @@ tests:
     # basins for the parallel strategy), incl. 15-min input
     microbenchmark:
       repeats: 20
+      epoch_basins: 413          # epoch cost of every case for all 413 CAMELS-US training basins
       cases:
         - {name: "FSSTS daily, 365 d", strategy: fssts, resolution: daily, batch: 256, steps: 365}
         - {name: "FSSTS hourly, 4320 h", strategy: fssts, resolution: hourly, batch: 256, steps: 4320}
