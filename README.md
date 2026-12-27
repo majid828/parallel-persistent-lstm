@@ -19,7 +19,7 @@ segments are grouped into batches differs. The sections below explain both in de
 The configuration files with **every test of our paper** (the experiments planned after the review of our manuscript)
 are in [`test/test_configs/combined_paper/`](test/test_configs/combined_paper/): `combined_paper_regimes.yml`, the
 regime study for the publication (about 220 basins chosen by hydrological regime, equal-budget tuning, per-regime and
-seasonal statistics; about 2 days on 2 GPUs), `combined_paper_one_day.yml`, the pilot (all tests on 40 basins, about
+seasonal statistics; about 2-3 days on 2 GPUs), `combined_paper_one_day.yml`, the pilot (all tests on 40 basins, about
 one day), and `combined_paper.yml`, the same tests on all 516 basins; see
 [Paper experiments](#8-paper-experiments-the-configuration-files-we-use).
 
@@ -397,13 +397,14 @@ strata of the basins sorted by the attribute; reproducible), the training-time e
 ### The regime study: `combined_paper_regimes.yml`
 
 **[`test/test_configs/combined_paper/combined_paper_regimes.yml`](test/test_configs/combined_paper/combined_paper_regimes.yml)**
-asks where the persistent strategies should beat window training, and tests it fairly. Same runner, data, split and
-model settings; what it adds:
+asks where the persistent strategies should beat window training, and tests it fairly. Same runner, data and model
+settings, with its own split by water year: training Oct 1990-Sep 2010, validation Oct 2010-Sep 2012, test
+Oct 2012-Sep 2014. What it adds:
 
 | | What | Why (reviewer comment) |
 |---|---|---|
 | Basins by regime | `data.regimes`: mutually exclusive groups defined **before training, from training-period data only**: long memory (top fifth of `memory_days`), snow (`frac_snow` >= 0.3), dry (`aridity` >= 1), flashy (bottom fifth of `memory_days`, little snow: the negative control), intermediate; 40 basins each (32 train, 8 held out), spread over `memory_days`; plus the EAAI nonstationary (12) and Pacific-Northwest snow (7) basins | 3, 4: the regimes where memory should matter, a control where it should not, and the two groups of comment 3 |
-| Memory index | `memory_days`: e-folding time of the autocorrelation of standardised daily discharge anomalies, 1990-2003 (the residence time of a linear reservoir); `acf_365`: their one-year autocorrelation | 4: a physical, pre-specified measure of catchment memory |
+| Memory index | `memory_days`: e-folding time of the autocorrelation of standardised daily discharge anomalies, 1990-2010 (the residence time of a linear reservoir); `acf_365`: their one-year autocorrelation | 4: a physical, pre-specified measure of catchment memory |
 | Matched lengths, 5 seeds | segment = FSSTS-LSTM window (365 d, 4320 h), 1 segment per batch; identical settings | 2, 5 |
 | Equal-budget tuning | `tests.tuning`: 4 variants per strategy (learning rate /3, x1, x3, and one budget knob: `+lrd10`, `homog-d365x4`, `+upd10`, 32 basins per batch); each strategy's best chosen on the **validation** period; the test period only reports the choice | 2: every strategy at its best for the same effort |
 | Per-regime and seasonal statistics | every comparison within each regime (Holm over regimes and pairs) and by season; TOST equivalence test (margin 0.02 NSE) for "no difference"; gain vs `memory_days` with a bootstrap interval of Spearman's rho | 3, 4, 5 |
@@ -424,7 +425,7 @@ python test/test_configs/combined_paper/combined_paper.py results --config $C --
 
 `plan --draw-basins` draws the basins and writes `basin_lists/regimes.csv` (every eligible basin with its regime,
 whether it was drawn and its attributes) and `subset.txt` (the thresholds and how many basins qualified per regime).
-The cost model estimates about 109 GPU hours of training (it overestimated hourly FSSTS-LSTM about 1.8 x in the pilot).
+The cost model estimates about 162 GPU hours of training (it overestimated hourly FSSTS-LSTM about 1.8 x in the pilot).
 Hourly FSSTS-LSTM is about a third of it: `--tests main tuning where_it_helps` first gives the headline comparison
 early; finished runs are kept.
 

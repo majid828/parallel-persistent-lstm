@@ -3,12 +3,14 @@
 #
 #     Persistent-state training of LSTM rainfall-runoff models -- the homogeneous and the parallel strategy
 #
-# Same runner, data, split, model settings and statistics as combined_paper.yml; what is new here:
+# Same runner, data, model settings and statistics as combined_paper.yml; what is new here:
+#   - Split by water year: training Oct 1990-Sep 2010 (20 years), validation Oct 2010-Sep 2012 (2 years), test
+#     Oct 2012-Sep 2014 (2 years), instead of the Gauch et al. (2021) split of combined_paper.yml.
 #   - Basins chosen by HYDROLOGICAL REGIME, defined before any model is trained and from TRAINING-PERIOD data only
 #     (data.regimes): long-memory (storage-dominated), snow, dry, intermediate and flashy (the negative control:
 #     short memory, where carrying a state should not help), plus the EAAI manuscript's nonstationary and Pacific-
 #     Northwest snow basins (the two groups of reviewer comment 3). memory_days = e-folding time of the autocorrelation
-#     of standardised daily discharge anomalies, 1990-2003: the residence time of a linear reservoir.
+#     of standardised daily discharge anomalies, 1990-2010: the residence time of a linear reservoir.
 #   - Matched lengths in the main comparison (segment = FSSTS-LSTM input window, 1 segment per batch), 5 seeds.
 #   - Equal-budget tuning (tests.tuning): 4 variants per strategy (learning rate, update budget, basins or segments
 #     per batch), each strategy's best chosen on the VALIDATION period; the test period only reports the choice.
@@ -69,10 +71,10 @@ data:
         basins: 40
         ungauged: 8
 
-periods:
-  train: [01/10/1990, 30/09/2003]
-  validation: [01/10/2003, 30/09/2008]
-  test: [01/10/2008, 30/09/2018]
+periods:                       # water years: WY1991-2010 train, WY2011-2012 validation, WY2013-2014 test
+  train: [01/10/1990, 30/09/2010]
+  validation: [01/10/2010, 30/09/2012]
+  test: [01/10/2012, 30/09/2014]
 
 seeds: [111, 222, 333, 444, 555]     # main comparison: all 5; every other test: the first 3 ('seeds: 3')
 
@@ -187,7 +189,7 @@ tests:
     basins: ungauged
     context: {daily: [30, 90, 365, 730, 1460], hourly: [168, 720, 4320, 8760]}
     warmup: {daily: [0, 30, 90, 365, 1095], hourly: [0, 168, 720, 8760]}
-    impulse: {factor: 0.5, water_year: 2009}
+    impulse: {factor: 0.5, water_year: 2013}     # the first test year; its effect is followed through WY2014
 
   train_deploy:
     priority: 1
