@@ -670,11 +670,27 @@ def planned_basin_counts(cfg: dict) -> Tuple[int, int]:
     return 516 - held, held
 
 
+SELECTION_KEYS = ("basin_file", "basin_lists_from", "n_basins", "stratify_by", "n_ungauged_basins", "regimes")
+
+
+def basin_selection(cfg: dict) -> dict:
+    """The settings that decide which basins are drawn (recorded with the lists, checked when they are reused)."""
+    return json.loads(json.dumps({"data": {k: cfg["data"].get(k) for k in SELECTION_KEYS},
+                                  "train_period": cfg["periods"]["train"]}, sort_keys=True, default=str))
+
+
 def set_basins(cfg: dict, out_dir: Path) -> Tuple[List[str], List[str]]:
-    """Training and held-out basins, drawn once per output folder (or copied from basin_lists_from) and reused."""
+    """Training and held-out basins, drawn once per output folder (or copied from basin_lists_from) and reused.
+    The selection settings are recorded in basin_lists/selection.json; lists drawn under other settings are refused."""
     import shutil
     train_file, held_file = basin_files(out_dir)
+    record = train_file.parent / "selection.json"
     if train_file.is_file() and held_file.is_file():
+        if record.is_file() and json.loads(record.read_text()) != basin_selection(cfg):
+            raise SystemExit(f"The basin selection in the config file (data: {', '.join(SELECTION_KEYS)}, or the "
+                             f"training period) differs from the one the basins in {train_file.parent} were drawn "
+                             f"with. To draw them again, remove {train_file} and {held_file}; or use another "
+                             f"--out-dir.")
         train, held = read_basins(train_file), read_basins(held_file)
     else:
         train_file.parent.mkdir(parents=True, exist_ok=True)
@@ -687,6 +703,7 @@ def set_basins(cfg: dict, out_dir: Path) -> Tuple[List[str], List[str]]:
             train, held = read_basins(train_file), read_basins(held_file)
         else:
             train, held = draw_basins(cfg, train_file, held_file)
+        record.write_text(json.dumps(basin_selection(cfg), indent=1, sort_keys=True) + "\n")
     if set(train) & set(held):
         raise SystemExit(f"{train_file} and {held_file} share basins.")
     return train, held

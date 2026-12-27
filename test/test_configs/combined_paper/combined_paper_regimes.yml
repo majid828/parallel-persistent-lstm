@@ -7,10 +7,12 @@
 #   - Split by water year: training Oct 1990-Sep 2010 (20 years), validation Oct 2010-Sep 2012 (2 years), test
 #     Oct 2012-Sep 2014 (2 years), instead of the Gauch et al. (2021) split of combined_paper.yml.
 #   - Basins chosen by HYDROLOGICAL REGIME, defined before any model is trained and from TRAINING-PERIOD data only
-#     (data.regimes): long-memory (storage-dominated), snow, dry, intermediate and flashy (the negative control:
-#     short memory, where carrying a state should not help), plus the EAAI manuscript's nonstationary and Pacific-
-#     Northwest snow basins (the two groups of reviewer comment 3). memory_days = e-folding time of the autocorrelation
-#     of standardised daily discharge anomalies, 1990-2010: the residence time of a linear reservoir.
+#     (data.regimes), ordered by the time scale of their memory against the input windows (365 d daily, 180 d
+#     hourly): multi-year carry-over (acf_365 >= 0.1), seasonal snow, rain-fed groundwater (baseflow index >= 0.65),
+#     dry, flashy (the negative control: short memory, where carrying a state should not help) and intermediate, plus
+#     the EAAI manuscript's nonstationary and Pacific-Northwest snow basins (the two groups of reviewer comment 3).
+#     memory_days = e-folding time of the autocorrelation of standardised daily discharge anomalies, acf_365 = their
+#     autocorrelation one year later, both 1990-2010; the CAMELS baseflow index is computed over 1989-2009.
 #   - Matched lengths in the main comparison (segment = FSSTS-LSTM input window, 1 segment per batch), 5 seeds.
 #   - Equal-budget tuning (tests.tuning): 4 variants per strategy (learning rate, update budget, basins or segments
 #     per batch), each strategy's best chosen on the VALIDATION period; the test period only reports the choice.
@@ -51,13 +53,17 @@ data:
         members: ["12040500", "12054000", "12056500", "12073500", "14138900", "14141500", "14154500"]
         basins: 7
         ungauged: 0
-      - name: long_memory            # storage-dominated: the top fifth of discharge memory (groundwater, lakes,
-        where: {memory_days: [p80, null]}    #   deep soils, snow + groundwater); the regime persistence should help
+      - name: multi_year             # memory beyond one year: >= 0.1 of a flow anomaly's correlation persists to the
+        where: {acf_365: [0.1, null]}        #   same day next year (snow + groundwater, Black Hills, Rockies, Michigan
+        basins: 36                           #   outwash); longer than the 365-day daily window. All 36 basins.
+        ungauged: 8
+      - name: snow                   # seasonal memory: >= 30 % of precipitation as snow (accumulation to melt spans
+        where: {frac_snow: [0.3, null]}      #   6-9 months, longer than the 180-day hourly FSSTS window)
         basins: 40
         ungauged: 8
-      - name: snow                   # seasonal memory: >= 30 % of precipitation as snow (accumulation to melt
-        where: {frac_snow: [0.3, null]}      #   spans 6-9 months, longer than the 180-day hourly FSSTS window)
-        basins: 40
+      - name: groundwater            # rain-fed storage: baseflow index >= 0.65 and little snow (the snow groups come
+        where: {baseflow_index: [0.65, null]}   # first): memory of weeks to months. All 38 basins.
+        basins: 38
         ungauged: 8
       - name: dry                    # water-limited (PET >= P): long soil-moisture deficits, intermittent flow
         where: {aridity: [1.0, null]}

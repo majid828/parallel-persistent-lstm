@@ -45,7 +45,7 @@ REGIMES = S.DEFAULT_CONFIG.parent / "combined_paper_regimes.yml"
 
 
 @pytest.mark.parametrize("path, n_train, kinds", [(S.DEFAULT_CONFIG, 413, S.TEST_KINDS), (ONE_DAY, 30, S.TEST_KINDS),
-                                                  (REGIMES, 179, S.ALL_KINDS)])
+                                                  (REGIMES, 205, S.ALL_KINDS)])
 def test_the_paper_config_expands_and_every_model_config_is_valid(path, n_train, kinds):
     from neuralhydrology.utils.config import Config
     from neuralhydrology.utils.persistentutils import validate_persistent_config
@@ -199,11 +199,11 @@ def test_learning_rate_and_update_options(name, factor, upd):
     assert spec.lr_factor == pytest.approx(factor) and spec.upd == upd
     assert S.parse_model(spec.id) == spec and spec.base == S.parse_model(name.split("+")[0])
     cfg = S.load_config(REGIMES)
-    nh = S.nh_config(spec, 111, cfg, 179)
-    base = S.nh_config(spec.base, 111, cfg, 179)
+    nh = S.nh_config(spec, 111, cfg, 205)
+    base = S.nh_config(spec.base, 111, cfg, 205)
     if upd:
-        assert nh["epochs"] * S.updates_per_epoch(spec, cfg, 179) >= upd * 1000 > \
-            (nh["epochs"] - 1) * S.updates_per_epoch(spec, cfg, 179)
+        assert nh["epochs"] * S.updates_per_epoch(spec, cfg, 205) >= upd * 1000 > \
+            (nh["epochs"] - 1) * S.updates_per_epoch(spec, cfg, 205)
     else:
         assert nh["epochs"] == base["epochs"]
         assert all(nh["learning_rate"][k] == pytest.approx(v * factor) for k, v in base["learning_rate"].items())
@@ -270,7 +270,13 @@ def test_regime_selection_on_the_test_data(tmp_path):
     assert longer.min() >= shorter.max()
     # the memory index uses the training period only, and is cached
     assert S.memory_index_file(tmp_path, cfg).is_file()
-    assert S.planned_basin_counts(S.load_config(REGIMES)) == (179, 40)
+    assert S.planned_basin_counts(S.load_config(REGIMES)) == (205, 48)
+    # lists drawn under other selection rules are refused, not silently reused
+    S.set_basins(cfg, tmp_path)                                               # same rules: reused
+    changed = S.load_config(REGIMES, smoke=True)
+    changed["data"]["regimes"]["groups"][0]["basins"] = 1
+    with pytest.raises(SystemExit, match="differs"):
+        S.set_basins(changed, tmp_path)
 
 
 def test_listed_members_form_their_own_group(tmp_path):
