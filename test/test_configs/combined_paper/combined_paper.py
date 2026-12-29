@@ -6,12 +6,14 @@ ONE configuration file, combined_paper.yml (same folder).
     plan      list every training run, evaluation and special job of the selected tests, with a rough cost
     run       train and evaluate on one or more GPUs (continues where it stopped; finished work is kept)
     results   tables, statistics and figures of everything that is finished (results/ in the output folder)
+    figures   redraw the figures only, from results/figure_data.pkl (written by 'results'; needs no data or runs)
 
     cd <repository> && export PYTHONPATH=$PWD
     python test/test_configs/combined_paper/combined_paper.py plan --out-dir ~/combined_paper
     python test/test_configs/combined_paper/combined_paper.py run --out-dir ~/combined_paper --gpus 0 1 --check-only
     python test/test_configs/combined_paper/combined_paper.py run --out-dir ~/combined_paper --gpus 0 1
     python test/test_configs/combined_paper/combined_paper.py results --out-dir ~/combined_paper
+    python test/test_configs/combined_paper/combined_paper.py figures --out-dir ~/combined_paper
 
 Selecting: --priority 1 (tests of priority 1 only), --tests main state_age, --resolutions daily.
 Smoke test (checks the code on the repository's 4-basin test data on the CPU in a few minutes; numbers mean nothing):
@@ -28,7 +30,7 @@ Output folder:
                                             context<K>, warmup<W>, continuous<W>, impulse, trainperiod
     cost/, synthetic/, missing_forcing/     special jobs
     logs/                   console output of every job
-    results/                RESULTS.md, tables/, figures/ (made by 'results')
+    results/                RESULTS.md, tables/, figures/ (with CAPTIONS.md), figure_data.pkl (made by 'results')
 
 Running the same command again continues: complete work is kept, trained runs are evaluated, runs whose settings in the
 config file changed are trained again in a new folder. Use tmux or screen on a remote machine.
@@ -661,6 +663,21 @@ def cmd_results(args):
     cp_results.make_all(cfg, out_dir, args)
 
 
+def cmd_figures(args):
+    """Redraw the figures from the figure data that 'results' saved (no data directory or runs needed)."""
+    import cp_figures as F
+    src = (args.figure_data or args.out_dir / "results" / "figure_data.pkl").expanduser().resolve()
+    if not src.is_file():
+        raise SystemExit(f"{src} does not exist: run 'results' first (it writes the file), or pass --figure-data.")
+    res_dir = args.out_dir.expanduser().resolve() / "results"
+    ctx, res = F.FigureContext.load(src, res_dir=res_dir)
+    figures = F.make_figures(ctx, res)
+    for note in ctx.notes:
+        print("  " + note)
+    print(f"Wrote {len([f for f in figures if f.suffix == '.pdf']) or len(figures)} figure(s) and CAPTIONS.md in "
+          f"{res_dir / 'figures'}")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -676,6 +693,9 @@ def main(argv=None):
     p = sub.add_parser("results", help="tables and figures")
     common_args(p)
     p.add_argument("--allow-missing-seeds", action="store_true", default=True)
+    p = sub.add_parser("figures", help="redraw the figures from results/figure_data.pkl")
+    p.add_argument("--out-dir", type=Path, required=True)
+    p.add_argument("--figure-data", type=Path, help="another figure_data.pkl (default: <out-dir>/results/)")
     p = sub.add_parser("_worker")
     p.add_argument("job", type=Path)
     p.add_argument("device", type=int)
@@ -687,6 +707,8 @@ def main(argv=None):
         cmd_run(args)
     elif args.command == "results":
         cmd_results(args)
+    elif args.command == "figures":
+        cmd_figures(args)
     else:
         cfg, out_dir = load(args)
         worker(args.job, args.device, cfg, out_dir)

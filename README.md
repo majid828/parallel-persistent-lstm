@@ -352,6 +352,7 @@ python test/test_configs/combined_paper/combined_paper.py plan    --out-dir ~/co
 python test/test_configs/combined_paper/combined_paper.py run     --out-dir ~/combined_paper --gpus 0 1 --check-only
 python test/test_configs/combined_paper/combined_paper.py run     --out-dir ~/combined_paper --gpus 0 1   # train + evaluate
 python test/test_configs/combined_paper/combined_paper.py results --out-dir ~/combined_paper              # tables + figures
+python test/test_configs/combined_paper/combined_paper.py figures --out-dir ~/combined_paper              # figures only
 ```
 
 - `run` continues where it stopped: finished runs are kept, missing or failed ones are trained, and a run whose
@@ -362,6 +363,11 @@ python test/test_configs/combined_paper/combined_paper.py results --out-dir ~/co
 - `results` writes `<out-dir>/results/RESULTS.md`, `tables/*.csv` and `figures/*.png|pdf`. Each test is scored on
   its own seeds, each paired comparison on the seeds both models have; per-basin differences come with bootstrap
   intervals, Wilcoxon tests and Holm's correction.
+- `results` also saves `results/figure_data.pkl`: everything the figures need (result tables, basin attributes, the
+  hydrograph series). `figures` redraws every figure from that file alone, without data or runs, so the figures can be
+  restyled on any machine. Captions are written to `figures/CAPTIONS.md`; the bundled font (Liberation Sans,
+  `assets/fonts`, SIL Open Font License) keeps the figures identical on every machine. After drawing, each figure is
+  checked for text that overlaps other text or plotted data, and any finding is printed and listed in RESULTS.md.
 - Set `data.data_dir` in the YAML file (or `--data-dir`) to your CAMELS-US folder.
 
 ### The one-day version: `combined_paper_one_day.yml`
