@@ -363,7 +363,7 @@ def specs_of(ctx: Context, test: str, res: str):
 
 
 def main_test(ctx: Context):
-    rows, per_basin, stats, curves = [], [], [], []
+    rows, per_basin, stats, curves, pair_stats = [], [], [], [], []
     ref = ctx.cfg["statistics"]["reference"]
     seeds = test_seeds(ctx, "main")
     for res in ("daily", "hourly"):
@@ -395,17 +395,30 @@ def main_test(ctx: Context):
                         stats.append({"resolution": res, "test": tag, "model": a, "against": b, "metric": metric,
                                       **out})
                         ps.append(out.get("p", np.nan))
+            # the pairs of statistics.regime_comparisons over all basins (e.g. homogeneous against FSSTS-LSTM),
+            # a family of its own for Holm's correction, so that the reference comparisons above are unchanged
+            for a, b in comparison_pairs(ctx, res):
+                if a not in tables or b not in tables:
+                    continue
+                ta, tb = paired_tables(ctx, tag, by_id[a], by_id[b], res, seeds)
+                if ta is None or tb is None or ta.empty or tb.empty:
+                    continue
+                for metric in ctx.metrics:
+                    pair_stats.append({"resolution": res, "test": tag, "model": a, "against": b, "metric": metric,
+                                       **paired(ctx, ta, tb, metric)})
         for spec in specs:
             if spec.strategy != "mts" or res == "daily":
                 c = validation_curve(ctx, spec)
                 if not c.empty:
                     curves.append(c.assign(resolution=res))
     out = {"summary": pd.DataFrame(rows), "per_basin": pd.concat(per_basin) if per_basin else pd.DataFrame(),
-           "stats": pd.DataFrame(stats), "curves": pd.concat(curves) if curves else pd.DataFrame()}
-    if not out["stats"].empty:
-        out["stats"]["p_holm"] = np.nan
-        for _, idx in out["stats"].groupby(["resolution", "test", "metric"]).groups.items():
-            out["stats"].loc[idx, "p_holm"] = holm(out["stats"].loc[idx, "p"])
+           "stats": pd.DataFrame(stats), "curves": pd.concat(curves) if curves else pd.DataFrame(),
+           "pair_stats": pd.DataFrame(pair_stats)}
+    for key in ("stats", "pair_stats"):
+        if not out[key].empty:
+            out[key]["p_holm"] = np.nan
+            for _, idx in out[key].groupby(["resolution", "test", "metric"]).groups.items():
+                out[key].loc[idx, "p_holm"] = holm(out[key].loc[idx, "p"])
     return out
 
 
@@ -1113,6 +1126,12 @@ def write_report(ctx: Context, res: dict, figures: list):
         L += ["Paired tests of the reference model against each other model (NSE):", ""]
         L += md(st[st["metric"] == "NSE"], ["resolution", "test", "model", "against", "median_diff", "ci_low",
                                             "ci_high", "p_holm", "share_better", "n_basins"], 4)
+    ps = m.get("pair_stats")
+    if ps is not None and not ps.empty:
+        L += ["Paired tests of the pairs of statistics.regime_comparisons over all basins (NSE; Holm's correction over "
+              "these pairs; p_equiv: TOST, |median difference| < statistics.equivalence_margin):", ""]
+        L += md(ps[ps["metric"] == "NSE"], ["resolution", "test", "model", "against", "median_diff", "ci_low",
+                                            "ci_high", "p_holm", "p_equiv", "share_better", "n_basins"], 4)
     L += ["## 2. Carrying the state at every gradient depth (comments 2, 4)", ""]
     d = res.get("depth", {})
     L += md(d.get("summary"), ["resolution", "test", "model", "depth_days", "median", "ci_low", "ci_high",
