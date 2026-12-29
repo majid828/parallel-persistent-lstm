@@ -1306,7 +1306,8 @@ def fig_cost(ctx, res):
     n_ep = int(mb["epoch_basins"].iloc[0]) if have[1] and "epoch_basins" in mb.columns else ctx.n_train
     names = "; ".join(str(n) for n in mb["name"]) if have[1] and "name" in mb.columns else ""
     cap = ("Training cost. (a) Best median validation NSE reached so far against training time (daily models; "
-           "validation on randomly drawn training basins during training, medians over seeds at each evaluated epoch). (b) Estimated minutes per epoch for {n_ep} training basins (timed updates × updates per epoch); "
+           "validation on randomly drawn training basins during training, medians over seeds at each evaluated "
+           f"epoch). (b) Estimated minutes per epoch for {n_ep} training basins (timed updates × updates per epoch); "
            "where a method was benchmarked with more than one setting, the first is filled and the longer ones are "
            "open, side by side" + (f" (settings: {names})" if names else "") + "; a cross marks a setting that did "
            "not fit in GPU memory. (c) Minutes per epoch against the number of training basins.")
