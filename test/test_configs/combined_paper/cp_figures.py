@@ -631,7 +631,7 @@ def make_figures(ctx, res: dict) -> list:
     apply_style()
     (ctx.res_dir / "figures").mkdir(parents=True, exist_ok=True)
     figures = []
-    for fn in (fig_state_age_samplers, fig_main_cdf, fig_depth_carry, fig_staleness, fig_memory, fig_train_deploy,
+    for fn in (fig_training_strategies, fig_state_age_samplers, fig_main_cdf, fig_depth_carry, fig_staleness, fig_memory, fig_train_deploy,
                fig_cost, fig_where, fig_synthetic, fig_ordering, fig_regime_map, fig_regime_gains, fig_seasonal_gains,
                fig_accuracy_vs_cost, fig_tuning, fig_seeds, fig_hydrographs, fig_missing):
         try:
@@ -651,6 +651,103 @@ def write_captions(ctx):
     for name in sorted(ctx.captions):
         L += [f"## {name}", "", ctx.captions[name], ""]
     (ctx.res_dir / "figures" / "CAPTIONS.md").write_text("\n".join(L))
+
+
+# ======================================================================================================================
+# 0. Schematic of the three training strategies (no data needed)
+# ======================================================================================================================
+def fig_training_strategies(ctx, res):
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import FancyArrowPatch, Rectangle
+    fig, axes = figure(PAGE, 2.25, 1, 3, wspace=0.05)
+    basins = ["Basin 1", "Basin 2", "Basin 3"]
+    h = 0.5                                          # bar height
+
+    def setup(ax):
+        for k in range(len(basins)):
+            ax.plot([0, 12], [k, k], color="#DDDDDD", lw=0.8, zorder=0, gid="nocheck")
+        ax.set_xlim(-0.2, 12.4)
+        ax.set_ylim(len(basins) - 0.4, -0.7)
+        ax.set_yticks(range(len(basins)), basins)
+        ax.set_xticks([])
+        ax.tick_params(axis="y", length=0)
+        for s in ("left", "top", "right"):
+            ax.spines[s].set_visible(False)
+        ax.annotate("", xy=(12.4, len(basins) - 0.4), xytext=(-0.2, len(basins) - 0.4), xycoords="data",
+                    arrowprops={"arrowstyle": "-|>", "color": INK, "lw": 0.6, "shrinkA": 0, "shrinkB": 0})
+        ax.spines["bottom"].set_visible(False)
+        ax.set_xlabel("Time")
+
+    def segment(ax, x0, x1, row, color, label=None, scored="all"):
+        ax.add_patch(Rectangle((x0, row - h / 2), x1 - x0, h, facecolor=lighten(color, 0.55) if scored == "last"
+                               else color, edgecolor=color if scored == "last" else "white", lw=0.8 if scored == "last"
+                               else 1.4, zorder=2))
+        if scored == "last":                         # FSSTS: only the last step of a window is predicted
+            ax.add_patch(Rectangle((x1 - 0.35, row - h / 2), 0.35, h, facecolor=color, edgecolor=color, lw=0.8,
+                                   zorder=3))
+        if label is not None:
+            ax.text((x0 + x1) / 2 - (0.17 if scored == "last" else 0), row, label, ha="center", va="center",
+                    fontsize=FS_SMALL, color="white" if scored != "last" else INK, zorder=4, gid="cell")
+
+    def zero(ax, x, row):
+        ax.plot([x], [row], ls="none", marker="o", ms=4.5, mfc="white", mec=INK, mew=0.8, zorder=5)
+
+    def carry(ax, x, row):
+        """Arc over the boundary at x: the final state of the segment on the left starts the one on the right."""
+        ax.add_patch(FancyArrowPatch((x - 0.75, row - h / 2 - 0.02), (x + 0.75, row - h / 2 - 0.02),
+                                     connectionstyle="arc3,rad=-0.55", arrowstyle="-|>", mutation_scale=6,
+                                     color=INK, lw=0.7, zorder=6, shrinkA=0, shrinkB=0))
+
+    # (a) FSSTS-LSTM: random windows, each from a zero state, one prediction each
+    ax = axes[0, 0]
+    setup(ax)
+    for (x0, row, k) in ((0.6, 0, 1), (5.2, 0, 1), (2.4, 1, 1), (7.4, 1, 2), (1.0, 2, 2), (6.0, 2, 2)):
+        segment(ax, x0, x0 + 4.0, row, VERMILION, str(k), scored="last")
+        zero(ax, x0, row)
+    panel(ax, "a", "FSSTS-LSTM")
+    # (b) homogeneous persistent: consecutive segments of one basin per update, state carried to the next update
+    ax = axes[0, 1]
+    setup(ax)
+    L = 4.0
+    # basins are interleaved at random (BasinChronoInterleaveBatchSampler); each basin's segments stay in time order
+    order = [(0, 0), (2, 0), (0, 1), (1, 0), (1, 1), (2, 1), (0, 2), (1, 2), (2, 2)]   # (basin, segment) per update
+    for k, (row, j) in enumerate(order, start=1):
+        segment(ax, j * L, (j + 1) * L, row, GREEN, str(k))
+        if j == 0:
+            zero(ax, 0, row)
+        else:
+            carry(ax, j * L, row)
+    panel(ax, "b", "Homogeneous persistent LSTM")
+    # (c) parallel persistent: one segment of every basin per update, in time order
+    ax = axes[0, 2]
+    setup(ax)
+    for j in range(3):
+        for row in range(len(basins)):
+            segment(ax, j * L, (j + 1) * L, row, BLUE, str(j + 1))
+            if j == 0:
+                zero(ax, 0, row)
+            else:
+                carry(ax, j * L, row)
+    panel(ax, "c", "Parallel persistent LSTM")
+    for a in axes[0, 1:]:
+        a.set_yticklabels([])
+    from matplotlib.patches import Patch
+    legend_above(fig, [Patch(facecolor=GREY, edgecolor=GREY, label="time steps in the loss"),
+                       Patch(facecolor=lighten(GREY, 0.55), edgecolor=GREY, label="input only"),
+                       Line2D([], [], ls="none", marker="o", ms=4.5, mfc="white", mec=INK, label="zero initial state"),
+                       Line2D([], [], ls="-", color=INK, lw=0.7, marker=">", ms=3.5, label="state carried over"),
+                       Line2D([], [], ls="none", marker="$1$", ms=5, color=INK, label="number: order of updates")],
+                 ncol=5)
+    cap = ("Training strategies compared in this study, shown for three basins. (a) FSSTS-LSTM: every sample is an input "
+           "window of fixed length taken at a random basin and time, run from a zero state; only the last time step "
+           "(daily) or the last 24 steps (hourly) enter the loss; a batch holds many such windows. (b) Homogeneous "
+           "persistent LSTM: an update uses consecutive, non-overlapping segments of one basin (one segment in the main "
+           "comparison), every time step enters the loss, and the final state is stored and used as the initial state of "
+           "that basin's next segment; the order of basins is drawn at random every epoch, each basin's segments staying "
+           "in time order. (c) Parallel persistent LSTM: an update uses one segment of "
+           "every basin (or of a subset of basins) at the same time level, so each basin's state is reused after one "
+           "update. Gradients stop at the start of each update's segments in (b) and (c).")
+    return save(fig, ctx, "fig00_training_strategies", cap)
 
 
 # ======================================================================================================================
@@ -710,8 +807,8 @@ def fig_main_cdf(ctx, res):
         return []
     nrow = int(np.ceil(len(panels) / 2))
     fig, axes = figure(PAGE, 2.35 * nrow + 0.1, nrow, 2, sharex=True, sharey=True)
-    q = pb.groupby(["resolution", "tag", "model"])["NSE"].quantile(0.10).min()
-    xmin = 0.0 if not np.isfinite(q) or q >= 0 else max(-1.0, np.floor(q * 5) / 5)
+    q = pb.groupby(["resolution", "tag", "model"])["NSE"].quantile(0.15).min()
+    xmin = 0.0 if not np.isfinite(q) or q >= 0 else max(-0.5, np.floor(q * 4) / 4)
     models_all = []
     lt = letters(len(panels))
     for ax, (r, t) in zip(axes.flat, panels):
@@ -736,7 +833,8 @@ def fig_main_cdf(ctx, res):
         grid(ax, "x")
         corner_legend(ax, hs, fmt_nse(meds), title="Median NSE",
                       locs=("upper left", "center left", "lower right"))
-        panel(ax, next(lt), f"{RES_LABEL[r]}, {TEST_LABEL[t]} (n = {sub['basin'].nunique()})")
+        n = sub.dropna(subset=["NSE"])["basin"].nunique()
+        panel(ax, next(lt), f"{RES_LABEL[r]}, {TEST_LABEL[t]} (n = {n})")
     for ax in axes.flat[len(panels):]:
         ax.set_visible(False)
     for ax in axes[-1, :]:
@@ -1132,15 +1230,18 @@ def fig_cost(ctx, res):
     if have[0]:
         cd = curves[curves["resolution"] == "daily"]
         for model in model_order(cd["model"].unique()):
-            g = cd[cd["model"] == model].groupby("epoch")[["minutes", "NSE"]].median()
+            g = cd[cd["model"] == model].groupby("epoch")[["minutes", "NSE"]].median().sort_index()
+            g = g[np.isfinite(g["NSE"])]
+            best = g["NSE"].cummax()                  # the model one would keep: best validation so far
             kw = line_kw(model)
-            ax.plot(g["minutes"].clip(lower=1e-3), g["NSE"], color=kw["color"], ls=kw["ls"], marker=kw["marker"],
-                    ms=3, lw=1.1, mfc=kw.get("mfc", kw["color"]), mec=kw["color"])
+            ax.step(g["minutes"].clip(lower=1e-3), best, where="post", color=kw["color"], ls=kw["ls"], lw=1.2)
+            ax.plot(g["minutes"].clip(lower=1e-3), best, ls="none", marker=kw["marker"], ms=3, color=kw["color"],
+                    mfc=kw.get("mfc", kw["color"]), mec=kw["color"])
             fams.append(S.parse_model(model).family)
         log_axis(ax, "x")
         grid(ax)
         ax.set_xlabel("Training time (min)")
-        ax.set_ylabel("Median validation NSE")
+        ax.set_ylabel("Best median validation NSE so far")
         panel(ax, "a", "Daily")
     else:
         ax.set_visible(False)
@@ -1204,8 +1305,8 @@ def fig_cost(ctx, res):
     legend_columns(fig, [[handle(f) for f in fams][:2], [handle(f) for f in fams][2:], extra])
     n_ep = int(mb["epoch_basins"].iloc[0]) if have[1] and "epoch_basins" in mb.columns else ctx.n_train
     names = "; ".join(str(n) for n in mb["name"]) if have[1] and "name" in mb.columns else ""
-    cap = ("Training cost. (a) Median validation NSE against training time (daily models; medians over seeds per "
-           f"epoch). (b) Estimated minutes per epoch for {n_ep} training basins (timed updates × updates per epoch); "
+    cap = ("Training cost. (a) Best median validation NSE reached so far against training time (daily models; "
+           "validation on randomly drawn training basins during training, medians over seeds at each evaluated epoch). (b) Estimated minutes per epoch for {n_ep} training basins (timed updates × updates per epoch); "
            "where a method was benchmarked with more than one setting, the first is filled and the longer ones are "
            "open, side by side" + (f" (settings: {names})" if names else "") + "; a cross marks a setting that did "
            "not fit in GPU memory. (c) Minutes per epoch against the number of training basins.")
@@ -1581,7 +1682,9 @@ def fig_accuracy_vs_cost(ctx, res):
 
 def tuning_label(model_id: str) -> str:
     s = S.parse_model(model_id)
-    opts = [o for o in (f"LR ×{s.lr_x:g}" if s.lr_x > 1 else "", f"LR ÷{s.lr_d:g}" if s.lr_d > 1 else "",
+    opts = [o for o in (f"{s.n_basins} basins per batch" if s.strategy == "parallel" and s.n_basins else "",
+                        f"{s.batch} segments per batch" if s.strategy == "homogeneous" and s.batch > 1 else "",
+                        f"LR ×{s.lr_x:g}" if s.lr_x > 1 else "", f"LR ÷{s.lr_d:g}" if s.lr_d > 1 else "",
                         f"≥ {s.upd}k updates" if s.upd else "") if o]
     return f"{STYLE[s.family]['short']}, " + (", ".join(opts) if opts else "as in the main comparison")
 
@@ -1624,7 +1727,8 @@ def fig_tuning(ctx, res):
     cap = (f"Tuning on the validation period ({period_text(ctx.cfg, 'validation')}): median NSE of every variant over "
            "the gauged basins in the validation period (markers; filled: the variant chosen for its strategy) and in "
            f"the test period ({period_text(ctx.cfg, 'test')}, vertical bars). Variants differ from the models of the "
-           "main comparison only in learning rate (LR, multiplied or divided) or a minimum number of weight updates.")
+           "main comparison only in what the label names: learning rate (LR, multiplied or divided), a minimum number of "
+           "weight updates, basins per batch (parallel) or consecutive segments per batch (homogeneous).")
     return save(fig, ctx, "fig15_tuning", cap)
 
 
