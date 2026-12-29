@@ -1081,7 +1081,14 @@ def make_all(cfg: dict, out_dir: Path, args=None):
                      if isinstance(v, pd.DataFrame) and "per_basin" in v.columns and k != "per_basin" else v)
         else:
             save(ctx, name, part)
-    figures = F.make_figures(ctx, res)
+    fctx = F.FigureContext.gather(ctx, res)
+    try:
+        print(f"  figure data: {fctx.dump(res)}", flush=True)
+    except Exception as err:  # noqa: BLE001 - the figures do not need the file
+        ctx.notes.append(f"figure data not saved ({type(err).__name__}: {err})")
+    print("  figures ...", flush=True)
+    figures = F.make_figures(fctx, res)
+    ctx.notes += fctx.notes
     write_report(ctx, res, figures)
     print(f"Wrote {ctx.res_dir / 'RESULTS.md'} and {len(figures)} figure(s) in {ctx.res_dir / 'figures'}")
 

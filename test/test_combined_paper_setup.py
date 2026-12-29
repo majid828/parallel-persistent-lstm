@@ -288,3 +288,25 @@ def test_listed_members_form_their_own_group(tmp_path):
     regimes = S.regimes_of(tmp_path)
     assert regimes["01022500"] == "listed" and "01022500" in train
     assert len(held) == 2 and sum(r == "rest" for r in regimes.values()) == 3
+
+
+def test_figures_redraw_from_the_saved_figure_data(tmp_path):
+    """The figure data round-trips through its file, and a figure is drawn from it with no text on the data."""
+    import numpy as np
+    import pandas as pd
+    import cp_figures as F
+    rng = np.random.default_rng(0)
+    rows = [{"resolution": "daily", "tag": t, "model": m, "basin": f"{b:08d}", "NSE": 1 - (1 - med) * rng.lognormal(0, .5)}
+            for t in ("gauged", "ungauged") for m, med in (("par-d365-all", .7), ("homog-d365x1", .75), ("fssts-d365", .73))
+            for b in range(60)]
+    res = {"main": {"per_basin": pd.DataFrame(rows)}}
+    cfg = S.load_config(S.DEFAULT_CONFIG)
+    cfg["figures"]["formats"] = ["png"]
+    ctx = F.FigureContext(cfg, tmp_path, n_train=60, n_held=60)
+    path = ctx.dump(res)
+    ctx2, res2 = F.FigureContext.load(path)
+    assert ctx2.n_train == 60 and res2["main"]["per_basin"].shape == res["main"]["per_basin"].shape
+    out = F.make_figures(ctx2, res2)
+    assert any(p.name == "fig02_main_comparison_cdf.png" for p in out)
+    assert not [n for n in ctx2.notes if n.startswith("figure ")], ctx2.notes
+    assert "fig02_main_comparison_cdf" in (tmp_path / "figures" / "CAPTIONS.md").read_text()
