@@ -1136,7 +1136,7 @@ def write_report(ctx: Context, res: dict, figures: list):
           f"{w['hourly'][0]:%Y-%m-%d %H:%M} to {w['hourly'][1]:%Y-%m-%d %H:%M}. Metrics of the seed-ensemble mean; "
           f"95 % intervals: bootstrap over basins ({cfg['statistics']['n_bootstrap']} resamples).", ""]
     m = res.get("main", {})
-    L += ["## 1. Main comparison (comments 2, 3)", ""]
+    L += ["## 1. Main comparison", ""]
     L += md(m.get("summary"), ["resolution", "test", "model", "NSE_median", "NSE_ci_low", "NSE_ci_high",
                                "median_KGE", "NSE_seed_min", "NSE_seed_max", "NSE_n_basins", "train_minutes",
                                "peak_gpu_mb"])
@@ -1151,7 +1151,7 @@ def write_report(ctx: Context, res: dict, figures: list):
               "these pairs; p_equiv: TOST, |median difference| < statistics.equivalence_margin):", ""]
         L += md(ps[ps["metric"] == "NSE"], ["resolution", "test", "model", "against", "median_diff", "ci_low",
                                             "ci_high", "p_holm", "p_equiv", "share_better", "n_basins"], 4)
-    L += ["## 2. Carrying the state at every gradient depth (comments 2, 4)", ""]
+    L += ["## 2. Carrying the state at every gradient depth", ""]
     d = res.get("depth", {})
     L += md(d.get("summary"), ["resolution", "test", "model", "depth_days", "median", "ci_low", "ci_high",
                                "seed_min", "seed_max", "train_minutes"])
@@ -1163,7 +1163,7 @@ def write_report(ctx: Context, res: dict, figures: list):
               "seeds of this test; Holm's correction within each resolution and basin set):", ""]
         L += md(d["gains_main"], ["resolution", "test", "model", "median_carry", "median_reset", "median_diff",
                                   "ci_low", "ci_high", "p_holm", "share_better", "n_basins"], 4)
-    L += ["## 3. State age: staleness of reused states (comment 5)", ""]
+    L += ["## 3. State age: staleness of reused states", ""]
     sa = res.get("state_age", {})
     L += ["State age of the samplers (updates between producing and using a cached state; 12-day segments), for "
           "this study's training basins and for the basin counts in tests.state_age.sampler_basins:", ""]
@@ -1172,7 +1172,7 @@ def write_report(ctx: Context, res: dict, figures: list):
                                 "c_gap_median", "loss_gap_median", "grad_cos_median", "n_probes"], 4)
     L += md(sa.get("performance"), ["resolution", "model", "basins_per_batch", "burn_in", "median", "ci_low",
                                     "ci_high", "train_minutes"])
-    L += ["## 4. Memory horizon (comment 4)", ""]
+    L += ["## 4. Memory horizon", ""]
     mh = res.get("memory", {})
     L += md(mh.get("horizon"), ["resolution", "model", "kind", "steps", "median", "ci_low", "ci_high"])
     imp = mh.get("impulse")
@@ -1185,10 +1185,10 @@ def write_report(ctx: Context, res: dict, figures: list):
               "flow falls below 5 % of its size during the perturbed year (censored = share of basins where it never "
               "did before the end of the test period):", ""]
         L += md(s, digits=2)
-    L += ["## 5. Train–deploy consistency (comment 3)", ""]
+    L += ["## 5. Train–deploy consistency", ""]
     L += md(res.get("train_deploy", {}).get("summary"), ["resolution", "model", "mode", "native", "median",
                                                          "ci_low", "ci_high"])
-    L += ["## 6. Cost (comment 3)", ""]
+    L += ["## 6. Cost", ""]
     c = res.get("cost", {})
     L += md(c.get("microbenchmark"), ["name", "status", "seconds_per_update", "updates_per_epoch",
                                       "minutes_per_epoch", "peak_gpu_mb"], 4)
@@ -1199,12 +1199,12 @@ def write_report(ctx: Context, res: dict, figures: list):
     L += md(wh.get("correlations"), ["resolution", "comparison", "attribute", "spearman_rho", "rho_ci_low",
                                      "rho_ci_high", "p_holm", "n"])
     L += md(wh.get("signatures"), ["resolution", "model", "metric", "median_abs_error"])
-    L += ["EAAI basin groups:", ""] + md(res.get("groups"))
+    L += ["Basin groups:", ""] + md(res.get("groups"))
     L += ["## 8. Ordering within an epoch", ""] + md(res.get("ordering", {}).get("trend"), digits=4)
     L += ["## 9. Synthetic basins with known memory", ""] + md(res.get("synthetic", {}).get("summary"))
     L += ["## 10. Missing forcing", ""] + md(res.get("missing", {}).get("summary"))
     if ctx.regimes:
-        L += ["## 11. Regimes: where the persistent strategies should help (comments 3, 4)", ""]
+        L += ["## 11. Regimes: where the persistent strategies should help", ""]
         how = ctx.out / "basin_lists" / "subset.txt"
         if how.is_file():
             L += ["```", how.read_text().strip(), "```", ""]
@@ -1225,7 +1225,7 @@ def write_report(ctx: Context, res: dict, figures: list):
                      "share_better", "n_basins"], 3)
     tu = res.get("tuning", {})
     if tu:
-        L += ["## 12. Equal-budget tuning, chosen on the validation period (comment 2)", ""]
+        L += ["## 12. Equal-budget tuning, chosen on the validation period", ""]
         L += md(tu.get("chosen"), ["resolution", "strategy", "model", "validation_NSE", "n_variants",
                                    "n_variants_planned"])
         L += md(tu.get("variants"), ["resolution", "strategy", "model", "lr_factor", "updates", "validation_NSE",

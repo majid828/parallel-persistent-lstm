@@ -58,7 +58,7 @@ model:
   optimizer: Adam
   clip_gradient_norm: 1
   nan_handling_method: masked  # no effect: not a NeuralHydrology method (those are masked_mean, input_replacing,
-                               # attention); kept as in the EAAI and HESS-note runs. Missing forcing: see gap handling
+                               # attention); kept as in the earlier runs. Missing forcing: see gap handling
   epochs: 30
   learning_rate: {0: 1.0e-3, 12: 1.0e-4, 15: 7.0e-5}   # by epoch; scaled with the epochs when min_updates raises them
   min_updates: 3000            # a persistent model with fewer optimizer updates in 30 epochs trains for more epochs
@@ -83,13 +83,13 @@ main_models:
 tests:
   main:
     priority: 1
-    answers: "Comments 2, 3: both strategies against FSSTS-LSTM and MTS-LSTM, same data and settings"
+    answers: "Both strategies against FSSTS-LSTM and MTS-LSTM, same data and settings"
     models: main_models
     evaluate: [gauged, ungauged]
 
   depth_and_carry:
     priority: 1
-    answers: "Comments 2, 4: carrying the state vs not, at several gradient depths (truncation lengths)"
+    answers: "Carrying the state vs not, at several gradient depths (truncation lengths)"
     models:
       daily:
         - "par-d{12,90,365}-all"                   # parallel, every basin per batch: gradient depth = segment
@@ -109,7 +109,7 @@ tests:
 
   state_age:
     priority: 1
-    answers: "Comment 5: how stale reused states are, and whether it matters (homogeneous vs parallel, burn-in)"
+    answers: "How stale reused states are, and whether it matters (homogeneous vs parallel, burn-in)"
     diagnostics: {probes_per_epoch: 20, n_basins: 8}
     sampler_basins: [train, 413]                   # state age of both samplers for 30 and for 413 training basins
     models:
@@ -129,7 +129,7 @@ tests:
 
   memory_horizon:
     priority: 1
-    answers: "Comment 4: how much past information the models use (evaluation only, no training)"
+    answers: "How much past information the models use (evaluation only, no training)"
     models: {daily: [par-d365-all, homog-d365x1, fssts-d365], hourly: [par-h4320-all, homog-h4320x1, fssts-h4320]}
     basins: ungauged
     context: {daily: [30, 90, 365, 730], hourly: [168, 720, 4320, 8760]}
@@ -138,14 +138,14 @@ tests:
 
   train_deploy:
     priority: 1
-    answers: "Comment 3 (practical value): NextGen runs the LSTM state forward; models trained with windows are not"
+    answers: "NextGen runs the LSTM state forward; models trained with windows are not"
     models: {daily: [fssts-d365, homog-d365x1, par-d365-all], hourly: [fssts-h4320, homog-h4320x1, par-h4320-all]}
     basins: ungauged
     modes: [windowed, continuous_warm, continuous_cold]
 
   cost:
     priority: 1
-    answers: "Comment 3: training time, GPU memory, time to accuracy, scaling with basins and resolution"
+    answers: "Training time, GPU memory, time to accuracy, scaling with basins and resolution"
     # time and peak GPU memory of single training updates on random data, at the full CAMELS-US scale (413 training
     # basins for the parallel strategy), incl. 15-min input
     microbenchmark:
@@ -177,7 +177,7 @@ tests:
 
   where_it_helps:
     priority: 2
-    answers: "Comment 4: in which basins and flow regimes carrying the state helps (analysis of the runs above)"
+    answers: "In which basins and flow regimes carrying the state helps (analysis of the runs above)"
     basins: gauged             # the 30 training basins in the test period (10 held-out basins are too few here)
     attributes: [baseflow_index, frac_snow, aridity, p_seasonality, high_prec_freq, area_gages2]
     comparisons:
@@ -193,7 +193,7 @@ tests:
 
   synthetic_memory:            # identical to combined_paper.yml
     priority: 1
-    answers: "Comment 4: basins with a KNOWN groundwater memory; do the models recover it, and does the state store it?"
+    answers: "Basins with a KNOWN groundwater memory; do the models recover it, and does the state store it?"
     residence_times: [30, 90, 365, 900, 1800]
     basins_per_group: 16
     models: [fssts-d365, par-d30-all, par-d30-all+nocarry]
@@ -213,7 +213,7 @@ statistics:
   confidence: 0.95
   metrics: [NSE, KGE, Pearson-r, Alpha-NSE, Beta-KGE, FHV, FLV, Peak-Timing]
 
-# Basin groups of the EAAI manuscript, reported separately wherever they are among the training or held-out basins
+# Basin groups of an earlier comparison, reported separately wherever they are among the training or held-out basins
 basin_groups:
   nonstationary: ["02096846", "04063700", "09065500", "04057510", "09066200", "08014500", "12082500", "12013500",
                   "12189500", "14185000", "12035000", "13331500"]

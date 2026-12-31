@@ -49,7 +49,8 @@ FAMILY_ORDER = ["parallel", "parallel-nocarry", "parallel-burnin", "homogeneous"
                 "fssts"]
 RES_LABEL = {"daily": "Daily", "hourly": "Hourly"}
 TEST_LABEL = {"gauged": "gauged basins", "ungauged": "held-out basins"}
-REGIME_NAME = {"eaai_nonstationary": "Non-stationary (pre-selected)", "eaai_snow_pnw": "Pacific NW snow (pre-selected)",
+REGIME_NAME = {"preselected_nonstationary": "Non-stationary (pre-selected)",
+               "preselected_snow_pnw": "Pacific NW snow (pre-selected)",
                "multi_year": "Multi-year memory", "snow": "Snow", "groundwater": "Groundwater", "dry": "Dry",
                "flashy": "Flashy", "intermediate": "Intermediate", "all": "All basins"}
 REGIME_COLORS = ["#0072B2", "#D55E00", "#009E73", "#CC79A7", "#56B4E9", "#E69F00", "#000000", "#8C6D31"]
@@ -252,6 +253,7 @@ def pair_label(a: str, b: str) -> str:
 
 
 def regime_label(r: str) -> str:
+    r = S.group_name(r)
     return REGIME_NAME.get(r, r.replace("_", " ").capitalize())
 
 

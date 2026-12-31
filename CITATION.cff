@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use this software, please cite it as below, and please also cite NeuralHydrology, on which it is built (see references)."
 type: software
 title: "parallel-persistent-lstm: persistent-state training of regional LSTM rainfall-runoff models in NeuralHydrology"
-version: "1.0.0"
+version: "1.0.1"
 license: BSD-3-Clause
 repository-code: "https://github.com/majid828/parallel-persistent-lstm"
 authors:
