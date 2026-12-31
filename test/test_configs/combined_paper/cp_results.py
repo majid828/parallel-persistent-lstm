@@ -423,7 +423,7 @@ def main_test(ctx: Context):
 
 
 def depth_test(ctx: Context):
-    rows, gains = [], []
+    rows, gains, main_gains = [], [], []
     seeds = test_seeds(ctx, "depth_and_carry")
     for res in ("daily", "hourly"):
         specs = specs_of(ctx, "depth_and_carry", res)
@@ -449,12 +449,31 @@ def depth_test(ctx: Context):
                         gains.append({"resolution": res, "test": tag, "model": spec.id, "strategy": spec.strategy,
                                       "depth_days": spec.depth_days(), **out,
                                       "per_basin": json.dumps(dict(zip(m["basin"], m["NSE"] - m["NSE_nocarry"])))})
+            # +nocarry twins of models trained in another test (the main homogeneous models): carry minus reset on
+            # the seeds both have. Kept apart from 'gains' (own Holm family) so the depth figures do not change.
+            for spec in specs:
+                if spec.persistent and spec.nocarry:
+                    carry = replace(spec, nocarry=False)
+                    if carry.id in tables:
+                        continue
+                    ta, tb = paired_tables(ctx, tag, carry, spec, res, seeds)
+                    if ta is None or tb is None or ta.empty or tb.empty:
+                        continue
+                    out = paired(ctx, ta, tb)
+                    main_gains.append({"resolution": res, "test": tag, "model": carry.id, "strategy": carry.strategy,
+                                       "depth_days": carry.depth_days(), "median_carry": float(ta["NSE"].median()),
+                                       "median_reset": float(tb["NSE"].median()), **out})
     g = pd.DataFrame(gains)
     if not g.empty:
         g["p_holm"] = np.nan
         for _, idx in g.groupby(["resolution", "test"]).groups.items():
             g.loc[idx, "p_holm"] = holm(g.loc[idx, "p"])
-    return {"summary": pd.DataFrame(rows), "gains": g}
+    gm = pd.DataFrame(main_gains)
+    if not gm.empty:
+        gm["p_holm"] = np.nan
+        for _, idx in gm.groupby(["resolution", "test"]).groups.items():
+            gm.loc[idx, "p_holm"] = holm(gm.loc[idx, "p"])
+    return {"summary": pd.DataFrame(rows), "gains": g, "gains_main": gm}
 
 
 def state_age_test(ctx: Context):
@@ -1139,6 +1158,11 @@ def write_report(ctx: Context, res: dict, figures: list):
     L += ["Effect of carrying the state (model minus its +nocarry twin, NSE):", ""]
     L += md(d.get("gains"), ["resolution", "test", "model", "depth_days", "median_diff", "ci_low", "ci_high",
                              "p_holm", "share_better", "n_basins"], 4)
+    if d.get("gains_main") is not None and not d["gains_main"].empty:
+        L += ["Effect of carrying the state for the models of the main comparison (carry minus its +nocarry twin on the "
+              "seeds of this test; Holm's correction within each resolution and basin set):", ""]
+        L += md(d["gains_main"], ["resolution", "test", "model", "median_carry", "median_reset", "median_diff",
+                                  "ci_low", "ci_high", "p_holm", "share_better", "n_basins"], 4)
     L += ["## 3. State age: staleness of reused states (comment 5)", ""]
     sa = res.get("state_age", {})
     L += ["State age of the samplers (updates between producing and using a cached state; 12-day segments), for "

@@ -1,19 +1,36 @@
 cff-version: 1.2.0
-message: "If you use this software, please cite it as below."
+message: "If you use this software, please cite it as below, and please also cite NeuralHydrology, on which it is built (see references)."
+type: software
+title: "parallel-persistent-lstm: persistent-state training of regional LSTM rainfall-runoff models in NeuralHydrology"
+version: "1.0.0"
+license: BSD-3-Clause
+repository-code: "https://github.com/majid828/parallel-persistent-lstm"
 authors:
-- family-names: "Kratzert"
-  given-names: "Frederik"
-- family-names: "Gauch"
-  given-names: "Martin"
-- family-names: "Nearing"
-  given-names: "Grey"
-- family-names: "Klotz"
-  given-names: "Daniel"
-title: "NeuralHydrology --- A Python library for Deep Learning research in hydrology"
-doi: 10.21105/joss.04050
-url: "https://doi.org/10.21105/joss.04050"
-preferred-citation:
-  type: article
+- family-names: "Shah"
+  given-names: "Majid Hussain"
+  affiliation: "Department of Geological Sciences, The University of Alabama"
+- family-names: "Zhang"
+  given-names: "Yong"
+  affiliation: "Department of Geological Sciences, The University of Alabama"
+- family-names: "Frame"
+  given-names: "Jonathan M."
+  affiliation: "Department of Geological Sciences, The University of Alabama"
+abstract: >-
+  A fork of NeuralHydrology 1.12.0 that adds persistent-state training of LSTMs, in which each
+  basin's record is cut into non-overlapping segments used in time order and the final state of one
+  segment is the initial state of the next, with a homogeneous (one basin per update) and a parallel
+  (many basins per update) strategy, and the configuration and scripts of the experiments of the
+  accompanying paper.
+keywords:
+- LSTM
+- rainfall-runoff modeling
+- persistent state
+- truncated backpropagation through time
+- hydrologic memory
+- CAMELS
+- NeuralHydrology
+references:
+- type: article
   authors:
   - family-names: "Kratzert"
     given-names: "Frederik"
@@ -23,13 +40,10 @@ preferred-citation:
     given-names: "Grey"
   - family-names: "Klotz"
     given-names: "Daniel"
-  doi: "10.21105/joss.04050"
-  journal: "Journal of Open Source Software"
-  publisher: 
-    name: "The Open Journal"
-  start: 4050 # First page number
-  end: 4050 # Last page number
   title: "NeuralHydrology --- A Python library for Deep Learning research in hydrology"
-  number: 71
+  journal: "Journal of Open Source Software"
   volume: 7
+  issue: 71
+  start: 4050
   year: 2022
+  doi: "10.21105/joss.04050"

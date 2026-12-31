@@ -26,6 +26,7 @@ import cp_setup as S
 HERE = Path(__file__).resolve().parent
 ASSETS = HERE / "assets"
 PAGE, COLUMN = 7.2, 3.5                        # inches: two-column and one-column width
+TEXT_WIDTH = 6.3                               # inches: text width of the article (16 cm), for schematics
 FS, FS_SMALL = 8, 7                            # axis labels, titles | ticks, legends, annotations
 
 BLUE, GREEN, VERMILION, PURPLE = "#0072B2", "#009E73", "#D55E00", "#CC79A7"
@@ -218,7 +219,7 @@ def sig_handles():
 
 
 def short(model_id: str) -> str:
-    """Compact name of a model: method, segment or window length, basins per batch and options."""
+    """Compact name of a model: method, segment or sequence length, basins per batch and options."""
     s = S.parse_model(model_id)
     if s.strategy == "mts":
         return "MTS-LSTM"
@@ -240,7 +241,7 @@ def short(model_id: str) -> str:
     elif s.strategy == "parallel":
         base = f"Parallel, {L}, {'all basins' if s.n_basins is None else f'{s.n_basins} basins'} per batch"
     elif s.strategy == "fssts":
-        base = f"FSSTS-LSTM, {L} window"
+        base = f"FSSTS-LSTM, {L} sequence"
     else:
         return S.describe(s)
     return ", ".join([base] + extra)
@@ -358,7 +359,7 @@ def sci_log(ax, axis="y"):
 
 
 def value_ticks(ax, values, axis="x", labels=None, minor=False):
-    """Ticks at the tested values themselves (window lengths, depths, basin counts), labelled plainly."""
+    """Ticks at the tested values themselves (sequence lengths, depths, basin counts), labelled plainly."""
     from matplotlib.ticker import FixedFormatter, FixedLocator, NullLocator
     pairs = sorted({float(v): (labels[k] if labels else f"{float(v):g}") for k, v in enumerate(values)}.items())
     a = ax.xaxis if axis == "x" else ax.yaxis
@@ -657,96 +658,115 @@ def write_captions(ctx):
 # 0. Schematic of the three training strategies (no data needed)
 # ======================================================================================================================
 def fig_training_strategies(ctx, res):
+    """Schematic of the three strategies on one training record, with the same length L for a sequence and a segment
+    (as in the study: 365 days or 4320 hours for both)."""
     from matplotlib.lines import Line2D
-    from matplotlib.patches import FancyArrowPatch, Rectangle
-    fig, axes = figure(PAGE, 2.25, 1, 3, wspace=0.05)
+    from matplotlib.patches import FancyArrowPatch, Patch, Rectangle
+    fig, axes = figure(TEXT_WIDTH, 4.5, 3, 1, hspace=0.1, gridspec_kw={"height_ratios": [1.45, 1.05, 0.95]})
     basins = ["Basin 1", "Basin 2", "Basin 3"]
-    h = 0.5                                          # bar height
+    L, T = 8, 24                                     # steps per sequence or segment; steps in the record
+    light = lighten(VERMILION, 0.55)
 
-    def setup(ax):
+    def setup(ax, top, bottom, time_axis=False):
         for k in range(len(basins)):
-            ax.plot([0, 12], [k, k], color="#DDDDDD", lw=0.8, zorder=0, gid="nocheck")
-        ax.set_xlim(-0.2, 12.4)
-        ax.set_ylim(len(basins) - 0.4, -0.7)
+            ax.plot([0, T], [k, k], color="#DDDDDD", lw=0.8, zorder=0, gid="nocheck")
+        ax.set_xlim(-0.6, T + 0.6)
+        ax.set_ylim(bottom, top)
         ax.set_yticks(range(len(basins)), basins)
         ax.set_xticks([])
         ax.tick_params(axis="y", length=0)
-        for s in ("left", "top", "right"):
-            ax.spines[s].set_visible(False)
-        ax.annotate("", xy=(12.4, len(basins) - 0.4), xytext=(-0.2, len(basins) - 0.4), xycoords="data",
-                    arrowprops={"arrowstyle": "-|>", "color": INK, "lw": 0.6, "shrinkA": 0, "shrinkB": 0})
-        ax.spines["bottom"].set_visible(False)
-        ax.set_xlabel("Time")
+        for s in ax.spines.values():
+            s.set_visible(False)
+        if time_axis:
+            ax.annotate("", xy=(T + 0.6, bottom), xytext=(-0.6, bottom), xycoords="data",
+                        arrowprops={"arrowstyle": "-|>", "color": INK, "lw": 0.6, "shrinkA": 0, "shrinkB": 0})
+            ax.set_xlabel("Time (steps of the training record)")
 
-    def segment(ax, x0, x1, row, color, label=None, scored="all"):
-        ax.add_patch(Rectangle((x0, row - h / 2), x1 - x0, h, facecolor=lighten(color, 0.55) if scored == "last"
-                               else color, edgecolor=color if scored == "last" else "white", lw=0.8 if scored == "last"
-                               else 1.4, zorder=2))
-        if scored == "last":                         # FSSTS: only the last step of a window is predicted
-            ax.add_patch(Rectangle((x1 - 0.35, row - h / 2), 0.35, h, facecolor=color, edgecolor=color, lw=0.8,
-                                   zorder=3))
-        if label is not None:
-            ax.text((x0 + x1) / 2 - (0.17 if scored == "last" else 0), row, label, ha="center", va="center",
-                    fontsize=FS_SMALL, color="white" if scored != "last" else INK, zorder=4, gid="cell")
+    def cells(ax, x0, y, n, height, color, last_only=False):
+        """n time steps from x0: all in the loss (solid), or only the last one (FSSTS)."""
+        for i in range(n):
+            scored = (not last_only) or i == n - 1
+            ax.add_patch(Rectangle((x0 + i, y - height / 2), 1, height, facecolor=color if scored else light,
+                                   edgecolor="white", lw=0.5, zorder=2))
+        ax.add_patch(Rectangle((x0, y - height / 2), n, height, facecolor="none",
+                               edgecolor=VERMILION if last_only else "white", lw=0.8 if last_only else 1.6, zorder=3))
 
-    def zero(ax, x, row):
-        ax.plot([x], [row], ls="none", marker="o", ms=4.5, mfc="white", mec=INK, mew=0.8, zorder=5)
+    def zero(ax, x, y):
+        ax.plot([x], [y], ls="none", marker="o", ms=4.0, mfc="white", mec=INK, mew=0.8, zorder=5)
 
-    def carry(ax, x, row):
+    def carry(ax, x, y, height):
         """Arc over the boundary at x: the final state of the segment on the left starts the one on the right."""
-        ax.add_patch(FancyArrowPatch((x - 0.75, row - h / 2 - 0.02), (x + 0.75, row - h / 2 - 0.02),
+        ax.add_patch(FancyArrowPatch((x - 0.85, y - height / 2 - 0.02), (x + 0.85, y - height / 2 - 0.02),
                                      connectionstyle="arc3,rad=-0.55", arrowstyle="-|>", mutation_scale=6,
                                      color=INK, lw=0.7, zorder=6, shrinkA=0, shrinkB=0))
 
-    # (a) FSSTS-LSTM: random windows, each from a zero state, one prediction each
+    def bracket(ax, x0, x1, y, text, above=True, ha="center"):
+        d = -0.07 if above else 0.07
+        ax.plot([x0, x0, x1, x1], [y - d, y, y, y - d], color=INK, lw=0.6, zorder=4, gid="nocheck")
+        ax.text((x0 + x1) / 2 if ha == "center" else x0, y + (-0.04 if above else 0.04), text, ha=ha,
+                va="bottom" if above else "top", fontsize=FS_SMALL, color=INK, zorder=4)
+
+    # (a) FSSTS-LSTM: a sequence of L steps ends at every step of the record, so consecutive sequences overlap in
+    # L - 1 steps; each starts from a zero state, only its last step enters the loss, and the sequences of all basins
+    # are shuffled into updates (numbers: the update that uses each sequence)
     ax = axes[0, 0]
-    setup(ax)
-    for (x0, row, k) in ((0.6, 0, 1), (5.2, 0, 1), (2.4, 1, 1), (7.4, 1, 2), (1.0, 2, 2), (6.0, 2, 2)):
-        segment(ax, x0, x0 + 4.0, row, VERMILION, str(k), scored="last")
-        zero(ax, x0, row)
-    panel(ax, "a", "FSSTS-LSTM")
-    # (b) homogeneous persistent: consecutive segments of one basin per update, state carried to the next update
-    ax = axes[0, 1]
-    setup(ax)
-    L = 4.0
-    # basins are interleaved at random (BasinChronoInterleaveBatchSampler); each basin's segments stay in time order
+    setup(ax, -0.95, 2.5)
+    hb, offs = 0.22, (-0.27, 0.0, 0.27)
+    starts = {0: 2, 1: 13, 2: 6}                    # first of three consecutive sequences shown per basin
+    updates = {0: (2, 1, 3), 1: (3, 2, 1), 2: (1, 3, 2)}
+    for row, s0 in starts.items():
+        for j, dy in enumerate(offs):
+            x0 = s0 + j
+            cells(ax, x0, row + dy, L, hb, VERMILION, last_only=True)
+            zero(ax, x0, row + dy)
+            ax.text(x0 + (L - 1) / 2, row + dy, str(updates[row][j]), ha="center", va="center", fontsize=FS_SMALL,
+                    color=INK, zorder=4, gid="cell")
+        ax.text(s0 + L + 2.5, row + offs[-1], "…", ha="left", va="center", fontsize=FS, color=INK)
+    bracket(ax, starts[0], starts[0] + L, -0.27 - hb / 2 - 0.08, f"sequence: L steps")
+    bracket(ax, starts[0] + 1, starts[0] + L, 0.27 + hb / 2 + 0.08, "shared by consecutive sequences: L − 1 steps",
+            above=False)
+    panel(ax, "a", "FSSTS-LSTM: overlapping sequences in random order")
+    # (b) homogeneous persistent: the record cut into non-overlapping segments; one segment of one basin per update,
+    # the state carried to that basin's next segment; basins in random order, each basin's segments in time order
+    hs = 0.46
     order = [(0, 0), (2, 0), (0, 1), (1, 0), (1, 1), (2, 1), (0, 2), (1, 2), (2, 2)]   # (basin, segment) per update
-    for k, (row, j) in enumerate(order, start=1):
-        segment(ax, j * L, (j + 1) * L, row, GREEN, str(k))
-        if j == 0:
-            zero(ax, 0, row)
-        else:
-            carry(ax, j * L, row)
-    panel(ax, "b", "Homogeneous persistent LSTM")
-    # (c) parallel persistent: one segment of every basin per update, in time order
-    ax = axes[0, 2]
-    setup(ax)
-    for j in range(3):
-        for row in range(len(basins)):
-            segment(ax, j * L, (j + 1) * L, row, BLUE, str(j + 1))
+    for letter, title, color, ink, numbers in (
+            ("b", "Homogeneous persistent LSTM: one segment of one basin per update", GREEN, INK,
+             {(row, j): k for k, (row, j) in enumerate(order, start=1)}),
+            ("c", "Parallel persistent LSTM: one segment of every basin per update", BLUE, "white",
+             {(row, j): j + 1 for row in range(3) for j in range(3)})):
+        ax = axes[{"b": 1, "c": 2}[letter], 0]
+        setup(ax, -0.6, 2.75 if letter == "b" else 2.5, time_axis=letter == "c")
+        for (row, j), k in numbers.items():
+            cells(ax, j * L, row, L, hs, color)
+            ax.text(j * L + (L - 1) / 2, row, str(k), ha="center", va="center", fontsize=FS_SMALL, color=ink,
+                    zorder=4, gid="cell")                  # centred in a step, clear of the step lines
             if j == 0:
                 zero(ax, 0, row)
             else:
-                carry(ax, j * L, row)
-    panel(ax, "c", "Parallel persistent LSTM")
-    for a in axes[0, 1:]:
-        a.set_yticklabels([])
-    from matplotlib.patches import Patch
-    legend_above(fig, [Patch(facecolor=GREY, edgecolor=GREY, label="time steps in the loss"),
-                       Patch(facecolor=lighten(GREY, 0.55), edgecolor=GREY, label="input only"),
-                       Line2D([], [], ls="none", marker="o", ms=4.5, mfc="white", mec=INK, label="zero initial state"),
+                carry(ax, j * L, row, hs)
+        if letter == "b":
+            bracket(ax, 0, L, 2 + hs / 2 + 0.1, "segment: L steps; segments do not overlap, so each step is used "
+                    "once per epoch", above=False, ha="left")
+        panel(ax, letter, title)
+    legend_above(fig, [Patch(facecolor=GREY, edgecolor="white", label="time step in the loss"),
+                       Patch(facecolor=lighten(GREY, 0.55), edgecolor="white", label="input only"),
+                       Line2D([], [], ls="none", marker="o", ms=4.0, mfc="white", mec=INK, label="zero initial state"),
                        Line2D([], [], ls="-", color=INK, lw=0.7, marker=">", ms=3.5, label="state carried over"),
-                       Line2D([], [], ls="none", marker="$1$", ms=5, color=INK, label="number: order of updates")],
+                       Line2D([], [], ls="none", marker="$1$", ms=5, color=INK, label="number: update that uses it")],
                  ncol=5)
-    cap = ("Training strategies compared in this study, shown for three basins. (a) FSSTS-LSTM: every sample is an input "
-           "window of fixed length taken at a random basin and time, run from a zero state; only the last time step "
-           "(daily) or the last 24 steps (hourly) enter the loss; a batch holds many such windows. (b) Homogeneous "
-           "persistent LSTM: an update uses consecutive, non-overlapping segments of one basin (one segment in the main "
-           "comparison), every time step enters the loss, and the final state is stored and used as the initial state of "
-           "that basin's next segment; the order of basins is drawn at random every epoch, each basin's segments staying "
-           "in time order. (c) Parallel persistent LSTM: an update uses one segment of "
-           "every basin (or of a subset of basins) at the same time level, so each basin's state is reused after one "
-           "update. Gradients stop at the start of each update's segments in (b) and (c).")
+    cap = ("The three training strategies on one training record, drawn with the same length L for a sequence and a "
+           "segment (8 steps here; 365 days or 4320 hours in the study). (a) FSSTS-LSTM: a sample is the input "
+           "sequence of L steps that ends at a given step, run from a zero state; only its last step (daily) or last "
+           "24 steps (hourly) enter the loss. A sequence ends at every step of the record (hourly: every 24 hours), so "
+           "consecutive sequences of a basin share L - 1 steps (hourly: L - 24) and each step is input to up to L "
+           "sequences; the sequences of all basins are shuffled, and an update holds 256 of them. (b) Homogeneous "
+           "persistent LSTM: the record is cut into consecutive, non-overlapping segments of L steps, so each step is "
+           "used once per epoch, and every step enters the loss. An update holds one segment of one basin (in the main "
+           "comparison), and its final state starts that basin's next segment; basins come in random order, each "
+           "basin's segments in time order. (c) Parallel persistent LSTM: the same segments, one of every basin from "
+           "the same period per update. Gradients stop at the start of each update's segments in (b) and (c). "
+           "Numbers: the update in which a sequence or segment is used.")
     return save(fig, ctx, "fig00_training_strategies", cap)
 
 
@@ -787,7 +807,7 @@ def fig_state_age_samplers(ctx, res):
     legend_above(fig, h_par + h_hom, ncol=2)
     cap = ("State age of a carried state (number of optimizer updates between the update that produced a basin's state "
            "and the one that uses it), from the repository's samplers for one epoch of "
-           f"{int(df['segment_days'].iloc[0]) if 'segment_days' in df.columns else 12}-day windows over the "
+           f"{int(df['segment_days'].iloc[0]) if 'segment_days' in df.columns else 12}-day segments over the "
            f"training period ({period_text(ctx.cfg, 'train')}). Lines: mean; bands: 5–95 % range (this study's "
            "basin count). The parallel strategy's state age falls as 1/(basins per batch); the homogeneous "
            "strategy's grows with the number of training basins.")
@@ -913,7 +933,7 @@ def fig_depth_carry(ctx, res):
                          [handle(f) for f in fams_seen if f.startswith("homogeneous")],
                          [handle(f) for f in fams_seen if f == "fssts"], sig_handles()])
     cap = ("Left: median NSE over held-out basins (95 % bootstrap interval) against gradient depth, the length of "
-           "history that back-propagation sees: the input window for FSSTS-LSTM, segment length × consecutive segments "
+           "history that back-propagation sees: the input sequence for FSSTS-LSTM, segment length × consecutive segments "
            "per batch for the homogeneous strategy and the segment length for the parallel strategy. Dashed lines and "
            "open markers: the same models with the state reset at every segment. Right: per-basin gain from carrying "
            "the state (median and 95 % bootstrap interval); full markers: Holm-corrected Wilcoxon p < 0.05 over the "
@@ -1080,7 +1100,7 @@ def fig_memory(ctx, res):
         per_day = 1 if r == "daily" else 24
         fig, axes = figure(PAGE, 4.7, 2, 2)
         models = model_order(hr["model"].unique())
-        for ax, kind, letter, xlabel in ((axes[0, 0], "context", "a", "Input window (days)"),
+        for ax, kind, letter, xlabel in ((axes[0, 0], "context", "a", "Input sequence length (days)"),
                                          (axes[0, 1], "warmup", "b", "Warm-up before the test period (days)")):
             zero_at = None
             for model in models:
@@ -1159,8 +1179,8 @@ def fig_memory(ctx, res):
             keys = [Line2D([], [], color=GREY, ls="--", lw=0.7, label="one year"),
                     plain_handle("memory beyond the test period", mfc="white", mec=GREY)]
         legend_columns(fig, [[handle(model=m, label=short(m)) for m in models], refs, keys])
-        cap = (f"Memory horizon of the {r} models. (a) Persistent models run as window models with an input window of "
-               "K days and a fresh state for every prediction (the FSSTS-LSTM at its own window, triangle); dotted: the "
+        cap = (f"Memory horizon of the {r} models. (a) Persistent models run like sequence models, with an input sequence of "
+               "K days and a fresh state for every prediction (the FSSTS-LSTM at its own sequence length, triangle); dotted: the "
                "same model run with a continuous state. (b) Accuracy against the warm-up before the test period "
                "(0 drawn at the left of the axis break). (c) Relative change of simulated flow after one water year "
                "of changed precipitation, by days after that year (median over held-out basins, band: interquartile "
@@ -1181,7 +1201,7 @@ def fig_train_deploy(ctx, res):
     rows = [r for r in ("daily", "hourly") if not s[s["resolution"] == r].empty]
     fig, axes = figure(PAGE if len(rows) > 1 else COLUMN, 2.35, 1, len(rows), sharey=True)
     modes = ["windowed", "continuous_warm", "continuous_cold"]
-    mode_label = {"windowed": "Fresh window\nper prediction", "continuous_warm": "Continuous,\nwarmed up",
+    mode_label = {"windowed": "Fresh sequence\nper prediction", "continuous_warm": "Continuous,\nwarmed up",
                   "continuous_cold": "Continuous,\ncold start"}
     lt = letters(len(rows))
     fams = []
@@ -1207,8 +1227,8 @@ def fig_train_deploy(ctx, res):
     legend_above(fig, [handle(f, line=False) for f in fams] +
                  [plain_handle("run as trained", mfc=GREY), plain_handle("run differently", mfc="white", mec=GREY)],
                  ncol=5)
-    cap = ("One trained model run three ways on the test period: with a fresh input window for every prediction (as "
-           "a window model is trained), with a continuous state after a warm-up, and with a continuous state from a "
+    cap = ("One trained model run three ways on the test period: with a fresh input sequence for every prediction (as "
+           "a sequence model is trained), with a continuous state after a warm-up, and with a continuous state from a "
            "cold start at the first test day. Filled markers: the way the model was trained. Medians over held-out "
            "basins with 95 % bootstrap intervals.")
     return save(fig, ctx, "fig06_train_deploy_consistency", cap)
@@ -1419,7 +1439,7 @@ def fig_synthetic(ctx, res):
     panel(axes[0, 0], "a")
     panel(axes[0, 1], "b")
     legend_above(fig, [handle(model=m, label=short(m)) for m in models] +
-                 [Line2D([], [], color=GREY, ls="--", lw=0.7, label="365 days (segment and window length)")], ncol=3)
+                 [Line2D([], [], color=GREY, ls="--", lw=0.7, label="365 days (segment and sequence length)")], ncol=3)
     cap = ("Synthetic basins with a known groundwater store of residence time τ. (a) Median NSE over basins (mean ± "
            "standard deviation over seeds); (b) R² of a linear probe that reads the groundwater storage from the "
            "LSTM cell state.")
@@ -1458,19 +1478,204 @@ def _regime_order(ctx):
     return ctx.regime_order or sorted(set(ctx.regimes.values()))
 
 
+# ---- map of the contiguous United States ----------------------------------------------------------------------------
+MAP_WIDTH = TEXT_WIDTH   # the map is drawn at the article's text width, so its labels print at size
+RIVER, LAKE, RIVER_INK = "#9CC3DA", "#DDEBF6", "#2B6A99"
+# rivers named on the map: the label goes on the river's course near the given lon/lat, where it covers fewest gauges
+RIVER_LABELS = {"Mississippi": (-91.15, 33.8), "Missouri": (-105.6, 48.05), "Ohio": (-86.3, 37.95),
+                "Arkansas": (-100.5, 37.9), "Red": (-98.6, 34.15), "Rio Grande": (-104.2, 29.75),
+                "Colorado": (-113.4, 36.15), "Columbia": (-119.6, 45.9), "Tennessee": (-88.0, 35.6)}
+# small eastern states labelled in the sea, with a leader line: lon/lat of the label
+STATE_OFFSETS = {"VT": (-72.45, 45.75), "NH": (-69.75, 43.2), "MA": (-69.3, 42.2), "RI": (-70.75, 40.95), "CT": (-72.4, 40.5),
+                 "NJ": (-73.15, 39.55), "DE": (-74.0, 38.45), "MD": (-74.95, 37.75)}
+
+
+def albers(lon, lat, lon0=-96.0, lat0=23.0, lat1=29.5, lat2=45.5, radius=6371.0):
+    """Albers equal-area conic projection (sphere) with the USGS parameters for the contiguous US; km."""
+    lon, lat = np.radians(np.asarray(lon, float)), np.radians(np.asarray(lat, float))
+    p0, p1, p2, l0 = np.radians([lat0, lat1, lat2, lon0])
+    n = (np.sin(p1) + np.sin(p2)) / 2
+    c = np.cos(p1) ** 2 + 2 * n * np.sin(p1)
+    rho = radius * np.sqrt(c - 2 * n * np.sin(lat)) / n
+    rho0 = radius * np.sqrt(c - 2 * n * np.sin(p0)) / n
+    theta = n * (lon - l0)
+    return rho * np.sin(theta), rho0 - rho * np.cos(theta)
+
+
+def _map_layers():
+    import json
+    path = ASSETS / "conus_map.json"
+    return json.loads(path.read_text()) if path.is_file() else None
+
+
+def _projected(ring):
+    x, y = albers(*np.asarray(ring).T)
+    return np.c_[x, y]
+
+
+def _draw_basemap(ax, layers):
+    """Neighbouring countries, states, lakes and rivers (context only: never checked as data). Rivers are clipped to
+    the US outline. Returns the projected courses of the rivers named in RIVER_LABELS."""
+    from matplotlib.collections import LineCollection, PolyCollection
+    from matplotlib.path import Path as MPath
+    from matplotlib.patches import PathPatch
+    # collections, not one artist per line: the PDF then holds each style (and the clip outline) once
+    ax.add_collection(PolyCollection([_projected(r) for r in layers["neighbours"]], facecolors="#EFEFEF",
+                                     edgecolors="none", zorder=0.3, gid="nocheck"))
+    ax.add_collection(PolyCollection([_projected(r) for st in layers["states"] for r in st["rings"]],
+                                     facecolors="white", edgecolors="#C4C4C4", linewidths=0.35, zorder=0.5,
+                                     gid="nocheck"))
+    rings = [_projected(r) for r in layers["usa"]]
+    codes = np.concatenate([[MPath.MOVETO] + [MPath.LINETO] * (len(r) - 1) for r in rings])
+    usa = PathPatch(MPath(np.vstack(rings), codes), fc="none", ec="#8C8C8C", lw=0.6, zorder=1.0, gid="nocheck")
+    ax.add_patch(usa)
+    widths = {1: 0.95, 2: 0.95, 3: 0.95, 4: 0.75, 5: 0.75, 6: 0.6, 7: 0.5, 8: 0.45, 9: 0.4, 10: 0.32, 11: 0.25}
+    courses, by_width = {}, {}
+    for river in layers["rivers"]:                        # lake centerlines too: lakes are drawn over them
+        for part in river["parts"]:
+            xy = _projected(part)
+            by_width.setdefault(widths.get(river["rank"], 0.25), []).append(xy)
+            if river["name"] in RIVER_LABELS and river.get("cla") == "River":
+                courses.setdefault(river["name"], []).append(xy)
+    for lw, segs in sorted(by_width.items()):
+        lc = LineCollection(segs, colors=RIVER, linewidths=lw, capstyle="round", zorder=0.8, gid="nocheck")
+        ax.add_collection(lc)
+        lc.set_clip_path(usa)
+    ax.add_collection(PolyCollection([_projected(r) for lake in layers["lakes"] for r in lake["rings"]],
+                                     facecolors=LAKE, edgecolors=RIVER, linewidths=0.3, zorder=0.9, gid="nocheck"))
+    return courses
+
+
+def _free_spot(path, x, y, box, obstacles, step=20.0, reach=320.0):
+    """Centre near (x, y), inside the state outline `path`, whose label box (half width, half height; km) covers the
+    least obstacle weight (obstacles: x, y, weight); ties go to the nearest. Returns the centre."""
+    hw, hh = box
+    best = None
+    for dx in np.arange(-reach, reach + 1, step):
+        for dy in np.arange(-reach, reach + 1, step):
+            cx, cy = x + dx, y + dy
+            corners = [(cx - hw * 0.6, cy - hh * 0.6), (cx + hw * 0.6, cy - hh * 0.6), (cx - hw * 0.6, cy + hh * 0.6),
+                       (cx + hw * 0.6, cy + hh * 0.6), (cx, cy)]
+            if not all(path.contains_point(c) for c in corners):
+                continue
+            inside = (np.abs(obstacles[:, 0] - cx) < hw) & (np.abs(obstacles[:, 1] - cy) < hh)
+            score = (float(obstacles[inside, 2].sum()), np.hypot(dx, dy))
+            if best is None or score < best[0]:
+                best = (score, (cx, cy))
+    return best[1] if best else (x, y)
+
+
+def _label_states(ax, layers, obstacles, km_per_pt):
+    """Two-letter state codes, moved inside each state to where they cover the fewest gauges; the smallest eastern
+    states are labelled in the sea with a leader line."""
+    import matplotlib.patheffects as pe
+    from matplotlib.path import Path as MPath
+    halo = [pe.withStroke(linewidth=2.0, foreground="white")]
+    box = (8.5 * km_per_pt + 2.5 * km_per_pt, 4.0 * km_per_pt + 2.5 * km_per_pt)   # 2 letters at 7 pt + marker radius
+    placed = []
+    for st in layers["states"]:
+        if st["postal"] == "DC":
+            continue
+        x0, y0 = albers(*st["label"])
+        if st["postal"] in STATE_OFFSETS:
+            x, y = albers(*STATE_OFFSETS[st["postal"]])
+            ax.plot([x, x0], [y, y0], color="#B0B0B0", lw=0.4, zorder=1.1, gid="nocheck")
+        else:
+            rings = [MPath(_projected(r)) for r in st["rings"]]
+            home = [r for r in rings if r.contains_point((x0, y0))]      # the part that holds the label point
+            area = lambda r: abs(np.cross(r.vertices[:-1], r.vertices[1:]).sum()) / 2
+            x, y = _free_spot(home[0] if home else max(rings, key=area), float(x0), float(y0), box, obstacles)
+        placed.append((x, y))
+        ax.text(x, y, st["postal"], ha="center", va="center", fontsize=FS_SMALL, color=GREY, zorder=4,
+                path_effects=halo)
+    return np.array(placed)
+
+
+def _text_points(ax, text, n=(7, 3)):
+    """Grid of points (data coordinates) covering a text's box, to keep other labels off it."""
+    bb = text.get_window_extent(ax.figure.canvas.get_renderer()).transformed(ax.transData.inverted())
+    gx, gy = np.meshgrid(np.linspace(bb.x0, bb.x1, n[0]), np.linspace(bb.y0, bb.y1, n[1]))
+    return np.c_[gx.ravel(), gy.ravel()]
+
+
+def _label_rivers(ax, courses, obstacles, reach=450.0):
+    """Name the main rivers along their course, in italics: of the vertices within `reach` km of the point given in
+    RIVER_LABELS, the label goes where it covers the least obstacle weight (gauges, earlier labels), then nearest.
+    Returns the points that the labels cover."""
+    import matplotlib.patheffects as pe
+    fig = ax.figure
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    to_px = ax.transData.transform
+    margin = 2.5 * fig.dpi / 72 / abs(to_px((1, 0))[0] - to_px((0, 0))[0])     # a marker's radius, in km
+    taken = np.empty((0, 3))
+    for name, (lon, lat) in RIVER_LABELS.items():
+        if name not in courses:
+            continue
+        tx, ty = albers(lon, lat)
+        best = None
+        for part in courses[name]:
+            near = np.flatnonzero(np.hypot(part[:, 0] - tx, part[:, 1] - ty) < reach)
+            for k in near:
+                lo, hi = max(k - 3, 0), min(k + 3, len(part) - 1)
+                if hi - lo < 2:
+                    continue
+                (x0, y0), (x1, y1) = to_px(part[lo]), to_px(part[hi])
+                angle = np.degrees(np.arctan2(y1 - y0, x1 - x0))
+                angle = angle - 180 if angle > 90 else angle + 180 if angle < -90 else angle
+                angle = angle + 180 if angle < -60 else angle          # steep labels read upwards
+                txt = ax.text(*part[k], name, rotation=angle, rotation_mode="anchor", ha="center", va="bottom",
+                              fontsize=FS_SMALL, fontstyle="italic")
+                bb = txt.get_window_extent(renderer).transformed(ax.transData.inverted())
+                txt.remove()
+                obs = np.vstack([obstacles, taken])
+                inside = ((obs[:, 0] > bb.x0 - margin) & (obs[:, 0] < bb.x1 + margin) &
+                          (obs[:, 1] > bb.y0 - margin) & (obs[:, 1] < bb.y1 + margin))
+                score = (float(obs[inside, 2].sum()), np.hypot(part[k, 0] - tx, part[k, 1] - ty))
+                if best is None or score < best[0]:
+                    best = (score, part[k], angle)
+        if best is None:
+            continue
+        txt = ax.text(*best[1], name, rotation=best[2], rotation_mode="anchor", ha="center", va="bottom",
+                      fontsize=FS_SMALL, fontstyle="italic", color=RIVER_INK, zorder=4,
+                      path_effects=[pe.withStroke(linewidth=2.0, foreground="white")])
+        pts = _text_points(ax, txt)
+        taken = np.vstack([taken, np.c_[pts, np.full(len(pts), 10.0)]])
+    return taken
+
+
+def _scale_bar(ax, x0, y0, km=500):
+    ax.plot([x0, x0 + km], [y0, y0], color=INK, lw=1.0, solid_capstyle="butt", zorder=4, gid="nocheck")
+    for x in (x0, x0 + km / 2, x0 + km):
+        ax.plot([x, x], [y0, y0 + 22], color=INK, lw=0.7, zorder=4, gid="nocheck")
+    for x, s in ((x0, "0"), (x0 + km / 2, f"{km // 2}"), (x0 + km, f"{km} km")):
+        ax.text(x, y0 + 34, s, ha="center", va="bottom", fontsize=FS_SMALL, color=INK)
+
+
 def fig_regime_map(ctx, res):
     from matplotlib.lines import Line2D
     df = ctx.regime_table
     if not ctx.regimes or df is None or not {"gauge_lat", "gauge_lon"} <= set(df.columns):
         return []
-    fig, axes = figure(PAGE, 3.9)
+    layers = _map_layers()
+    if layers:
+        usa = np.vstack([_projected(r) for r in layers["usa"]])
+        (x_lo, y_lo), (x_hi, y_hi) = usa.min(0) - 30, usa.max(0) + 30
+        fig, axes = figure(MAP_WIDTH, MAP_WIDTH * (y_hi - y_lo) / (x_hi - x_lo) + 0.05)
+    else:
+        fig, axes = figure(PAGE, 3.9)
     ax = axes[0, 0]
-    outline = ASSETS / "conus_outline.csv"
-    if outline.is_file():
-        o = pd.read_csv(outline, comment="#")
-        ax.plot(o["lon"], o["lat"], color="#9A9A9A", lw=0.6, zorder=1, gid="nocheck")
+    if layers:
+        project = albers
+        courses = _draw_basemap(ax, layers)
+    else:                                                    # old outline only, plain longitude and latitude
+        project = lambda lon, lat: (np.asarray(lon), np.asarray(lat))
+        outline = ASSETS / "conus_outline.csv"
+        if outline.is_file():
+            o = pd.read_csv(outline, comment="#")
+            ax.plot(o["lon"], o["lat"], color="#9A9A9A", lw=0.6, zorder=1, gid="nocheck")
     pool = df[df["role"] == "not drawn"]
-    ax.scatter(pool["gauge_lon"], pool["gauge_lat"], s=4, color="#D2D2D2", lw=0, zorder=2)
+    ax.scatter(*project(pool["gauge_lon"], pool["gauge_lat"]), s=4, color="#BDBDBD", lw=0, zorder=2)
     handles = []
     for i, regime in enumerate(_regime_order(ctx)):
         c, mk = REGIME_COLORS[i % len(REGIME_COLORS)], REGIME_MARKERS[i % len(REGIME_MARKERS)]
@@ -1479,24 +1684,41 @@ def fig_regime_map(ctx, res):
             g = df[(df["regime"] == regime) & (df["role"] == role)]
             n[role] = len(g)
             if not g.empty:
-                ax.scatter(g["gauge_lon"], g["gauge_lat"], s=16, marker=mk, facecolor=c if filled else "white",
-                           edgecolor=c, lw=0.8, zorder=3)
+                ax.scatter(*project(g["gauge_lon"], g["gauge_lat"]), s=16, marker=mk,
+                           facecolor=c if filled else "white", edgecolor=c, lw=0.8, zorder=3)
         handles.append(Line2D([], [], ls="none", marker=mk, color=c, ms=4.5,
                               label=f"{regime_label(regime)} ({n['train']} + {n['ungauged']})"))
     handles += [plain_handle("training basin", color=INK), plain_handle("held-out basin", mfc="white", mec=INK),
-                plain_handle("other CAMELS basin", color="#D2D2D2", ms=3)]
-    ax.set_aspect(1 / np.cos(np.deg2rad(38)))
-    ax.set_xlim(-126, -66)
-    ax.set_ylim(24, 50)
-    ax.set_xlabel("Longitude (°)")
-    ax.set_ylabel("Latitude (°)")
+                plain_handle("other CAMELS basin", color="#BDBDBD", ms=3)]
+    if layers:
+        handles += [Line2D([], [], color=RIVER, lw=1.0, label="river"),
+                    Line2D([], [], ls="none", marker="s", ms=5, mfc=LAKE, mec=RIVER, mew=0.5, label="lake")]
+        ax.set_xlim(x_lo, x_hi)
+        ax.set_ylim(y_lo, y_hi)
+        ax.set_aspect("equal")
+        fig.canvas.draw()
+        km_per_pt = (x_hi - x_lo) / (ax.get_window_extent().width / fig.dpi * 72)
+        weight = np.where(df["role"] == "not drawn", 1.0, 3.0)        # a regime marker counts more than a grey dot
+        gauges = np.c_[np.c_[project(df["gauge_lon"], df["gauge_lat"])], weight]
+        river_labels = _label_rivers(ax, courses, gauges)
+        _label_states(ax, layers, np.vstack([gauges, river_labels]), km_per_pt)
+        _scale_bar(ax, x_lo + 30, y_lo + 30)
+        ax.set_xticks([])
+        ax.set_yticks([])
+    else:
+        ax.set_aspect(1 / np.cos(np.deg2rad(38)))
+        ax.set_xlim(-126, -66)
+        ax.set_ylim(24, 50)
+        ax.set_xlabel("Longitude (°)")
+        ax.set_ylabel("Latitude (°)")
+        ax.tick_params(length=0)
     for s in ax.spines.values():
         s.set_visible(False)
-    ax.tick_params(length=0)
     legend_above(fig, handles, ncol=4)
     cap = ("Basins of the regime study at their CAMELS gauges. Regimes are assigned in the order of the legend (first "
            "match), from training-period data only; numbers: training + held-out basins. Grey: eligible basins not "
-           "drawn. Outline: Natural Earth 1:110m.")
+           "drawn. " + ("State borders, lakes and rivers (the main rivers named): Natural Earth, 1:50m and 1:10m; "
+                        "Albers equal-area conic projection." if layers else "Outline: Natural Earth 1:110m."))
     return save(fig, ctx, "fig11_regime_map", cap)
 
 
