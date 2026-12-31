@@ -602,7 +602,10 @@ def train_deploy_test(ctx: Context):
 
 def cost_test(ctx: Context):
     out = {}
-    mb = ctx.out / "cost" / "microbenchmark" / "microbenchmark.csv"
+    from cp_special import MICROBENCHMARK_DIR
+    mb = ctx.out / "cost" / MICROBENCHMARK_DIR / "microbenchmark.csv"
+    if not mb.is_file():                               # results of version 1 (before the memory and rounding fixes)
+        mb = ctx.out / "cost" / "microbenchmark" / "microbenchmark.csv"
     if mb.is_file():
         df = pd.read_csv(mb)
         # epoch cost of every case for the same number of training basins (microbenchmark.epoch_basins, default:
@@ -620,12 +623,120 @@ def cost_test(ctx: Context):
         df["updates_per_epoch"] = upd
         df["minutes_per_epoch"] = df["seconds_per_update"] * df["updates_per_epoch"] / 60
         out["microbenchmark"] = df
+        out["microbenchmark_source"] = pd.DataFrame([{"folder": mb.parent.name}])
     rows = []
     for f in sorted((ctx.out / "cost" / "scaling").glob("*/done.json")):
         rows.append(json.loads(f.read_text()))
     if rows:
         out["scaling"] = pd.DataFrame(rows)
+    out["epoch_breakdown"] = epoch_breakdown(ctx)
     return out
+
+
+def epoch_breakdown(ctx: Context) -> pd.DataFrame:
+    """Where the time of a training epoch goes, for the models of the main comparison: the epoch's wall time
+    (epochs.csv, diagnostics removed, as in run_cost), the update intervals (updates.csv: from one logged update to
+    the next, batch loading included; the first one runs from the start of the epoch, so it also holds the start of
+    the data loader and sampler) and the median interval times the number of updates, which is what the scaling runs
+    and the microbenchmark report per epoch. Medians over the epochs and seeds of a model."""
+    rows = []
+    for res in ("daily", "hourly"):
+        for spec in specs_of(ctx, "main", res):
+            for seed in ctx.cfg["seeds"]:
+                run = ctx.trained(spec, seed)
+                if run is None or not (run / "epochs.csv").is_file() or not (run / "updates.csv").is_file():
+                    continue
+                ep = pd.read_csv(run / "epochs.csv")
+                up = pd.read_csv(run / "updates.csv")
+                sec = ep.set_index("epoch")["seconds"] - ep.set_index("epoch").get("diagnostics_seconds", 0)
+                upd = up.groupby("epoch")["seconds"].agg(["sum", "median", "count", "first"])
+                for epoch, total in sec.items():
+                    if epoch not in upd.index:
+                        continue
+                    rows.append({"resolution": res, "model": spec.id, "seed": seed, "epoch": int(epoch),
+                                 "epoch_seconds": float(total), "update_seconds": float(upd.loc[epoch, "sum"]),
+                                 "median_update_seconds": float(upd.loc[epoch, "median"]),
+                                 "first_update_seconds": float(upd.loc[epoch, "first"]),
+                                 "updates": int(upd.loc[epoch, "count"])})
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return df
+    df["other_seconds"] = df["epoch_seconds"] - df["update_seconds"]
+    g = df.groupby(["resolution", "model"])
+    out = g[["epoch_seconds", "update_seconds", "other_seconds", "median_update_seconds", "first_update_seconds",
+             "updates"]].median()
+    out["epochs"] = g.size()
+    out["total_minutes"] = g["epoch_seconds"].sum() / g["seed"].nunique() / 60
+    out["median_update_x_updates_minutes"] = out["median_update_seconds"] * out["updates"] / 60
+    return out.reset_index()
+
+
+# ======================================================================================================================
+# Low flows: simulated flows at or below zero, and a direct low-flow volume error
+# ======================================================================================================================
+def low_flow_metrics(obs: pd.Series, sim: pd.Series, low: float = 0.3) -> dict:
+    """Low-flow diagnostics of one basin on the steps that have both series. FLV (Yilmaz et al., 2008) works on
+    logarithms, for which NeuralHydrology sets simulated flows <= 0 to 1e-6, so a few such steps can dominate it.
+    These diagnostics use the flows themselves:
+    - le0: share of steps with simulated flow <= 0;
+    - fdc_bias: volume bias (%) of the low segment of the flow duration curve (the lowest `low` share of the sorted
+      flows, simulated and observed sorted separately): 100 (sum sim - sum obs) / sum obs; negative = too little;
+    - time_bias: the same on the time steps when the observed flow is at or below its `low` quantile (paired in time)."""
+    both = obs.notna() & sim.notna()
+    o, s = obs[both].to_numpy(float), sim[both].to_numpy(float)
+    out = {"n_steps": int(both.sum()), "n_le0": int(np.sum(s <= 0)), "le0": np.nan, "fdc_bias": np.nan,
+           "time_bias": np.nan}
+    if len(o) < 10:
+        return out
+    out["le0"] = float(np.mean(s <= 0))
+    n_low = max(1, int(round(low * len(o))))
+    o_low, s_low = np.sort(o)[:n_low], np.sort(s)[:n_low]
+    if np.sum(o_low) > 0:
+        out["fdc_bias"] = float(100 * (np.sum(s_low) - np.sum(o_low)) / np.sum(o_low))
+    mask = o <= np.quantile(o, low)
+    if np.sum(o[mask]) > 0:
+        out["time_bias"] = float(100 * (np.sum(s[mask]) - np.sum(o[mask])) / np.sum(o[mask]))
+    return out
+
+
+def low_flow_test(ctx: Context):
+    """Low-flow diagnostics of the models of the main comparison (seed ensemble; le0 also per seed), cached."""
+    seeds = test_seeds(ctx, "main")
+    per_basin, rows = [], []
+    for res in ("daily", "hourly"):
+        for tag in ("gauged", "ungauged"):
+            for spec in specs_of(ctx, "main", res):
+                files = ctx.result_files(tag, spec)
+                files = {k: v for k, v in files.items() if seeds is None or k in set(seeds)}
+                if not files:
+                    continue
+                key = f"lowflow__{tag}__{spec.safe}__{res}__seeds{'-'.join(map(str, sorted(files)))}"
+                cache = ctx.res_dir / "cache" / f"{key}.csv"
+                stamp = max(f.stat().st_mtime for f in files.values())
+                if cache.is_file() and cache.stat().st_mtime >= stamp:
+                    df = pd.read_csv(cache, dtype={"basin": str})
+                else:
+                    recs = []
+                    for basin, (obs, mean, per_seed) in ensemble(ctx, files, res).items():
+                        r = {"basin": basin, "model": spec.id, "tag": tag, "resolution": res,
+                             **low_flow_metrics(obs, mean)}
+                        seed_le0 = [low_flow_metrics(obs, v)["le0"] for v in per_seed.values()]
+                        r["le0_seed_mean"] = float(np.nanmean(seed_le0)) if seed_le0 else np.nan
+                        recs.append(r)
+                    df = pd.DataFrame(recs)
+                    df.to_csv(cache, index=False)
+                per_basin.append(df)
+                n_boot, conf = int(ctx.cfg["statistics"]["n_bootstrap"]), float(ctx.cfg["statistics"]["confidence"])
+                row = {"resolution": res, "test": tag, "model": spec.id, "n_basins": len(df),
+                       "steps_le0_share": float(df["n_le0"].sum() / max(df["n_steps"].sum(), 1)),
+                       "basins_with_le0": int((df["n_le0"] > 0).sum()),
+                       "median_le0_seed_mean": float(df["le0_seed_mean"].median())}
+                for m in ("fdc_bias", "time_bias"):
+                    lo, hi = bootstrap_median_ci(df[m], n_boot, conf)
+                    row.update({f"median_{m}": float(df[m].median()), f"{m}_ci_low": lo, f"{m}_ci_high": hi,
+                                f"share_{m}_negative": float((df[m].dropna() < 0).mean())})
+                rows.append(row)
+    return {"summary": pd.DataFrame(rows), "per_basin": pd.concat(per_basin) if per_basin else pd.DataFrame()}
 
 
 def where_test(ctx: Context, main: dict, depth: dict):
@@ -755,7 +866,28 @@ def missing_test(ctx: Context):
         rows.append({"test": test, "model": model, "eval_mode": mode, "basin": basin,
                      "NSE": float(1 - np.sum((s - o) ** 2) / np.sum((o - o.mean()) ** 2))})
     df = pd.DataFrame(rows)
-    return {"per_basin": df, "summary": df.groupby(["test", "model", "eval_mode"])["NSE"].median().reset_index()}
+    # the rows score different days (the reset rule leaves out whole segments with missing forcing, the carry rule
+    # only the missing steps): score all rows of a basin again on the days that every row has
+    ens = ens.assign(ok=ens["obs"].notna() & ens["sim"].notna())
+    n_rows = ens.groupby(["test", "model", "eval_mode"]).ngroups
+    have = ens[ens["ok"]].groupby(["basin", "date"]).size()
+    common = have[have == n_rows].reset_index()[["basin", "date"]]
+    c = ens[ens["ok"]].merge(common, on=["basin", "date"])
+    common_rows = []
+    for (test, model, mode, basin), g in c.groupby(["test", "model", "eval_mode", "basin"]):
+        o, s = g["obs"], g["sim"]
+        common_rows.append({"test": test, "model": model, "eval_mode": mode, "basin": basin, "n_days": len(g),
+                            "NSE": float(1 - np.sum((s - o) ** 2) / np.sum((o - o.mean()) ** 2))})
+    dc = pd.DataFrame(common_rows)
+    days = ens[ens["ok"]].groupby(["test", "model", "eval_mode", "basin"]).size().rename("n_days").reset_index()
+    df = df.merge(days, on=["test", "model", "eval_mode", "basin"], how="left")
+    summ = df.groupby(["test", "model", "eval_mode"]).agg(NSE=("NSE", "median"), n_days=("n_days", "median"))
+    out = {"per_basin": df, "summary": summ.reset_index()}
+    if not dc.empty:
+        out["per_basin_common"] = dc
+        out["summary_common"] = dc.groupby(["test", "model", "eval_mode"]).agg(
+            NSE=("NSE", "median"), n_days=("n_days", "median")).reset_index()
+    return out
 
 
 # ======================================================================================================================
@@ -1079,7 +1211,7 @@ def make_all(cfg: dict, out_dir: Path, args=None):
              ("state_age", lambda: state_age_test(ctx)), ("memory", lambda: memory_test(ctx)),
              ("train_deploy", lambda: train_deploy_test(ctx)), ("cost", lambda: cost_test(ctx)),
              ("ordering", lambda: ordering_test(ctx)), ("synthetic", lambda: synthetic_test(ctx)),
-             ("missing", lambda: missing_test(ctx))]
+             ("missing", lambda: missing_test(ctx)), ("low_flow", lambda: low_flow_test(ctx))]
     for name, fn in steps:
         print(f"  {name} ...", flush=True)
         try:

@@ -876,11 +876,39 @@ def fig_main_cdf(ctx, res):
 # ======================================================================================================================
 # 3. Carrying the state at every gradient depth
 # ======================================================================================================================
+def _main_model_depth_points(res) -> pd.DataFrame:
+    """Held-out medians of the main-comparison models that the depth test did not train (FSSTS-LSTM with the 365-day
+    and 4320-hour sequences, the homogeneous models with one segment per update), from the train-deploy test, which
+    scores them the way they were trained on the same three seeds as the depth test."""
+    td = res.get("train_deploy", {}).get("summary")
+    if td is None or td.empty:
+        return pd.DataFrame()
+    rows = []
+    for _, r in td[td["native"].astype(bool)].iterrows():
+        try:
+            spec = S.parse_model(r["model"])
+        except ValueError:
+            continue
+        if spec.strategy not in ("fssts", "homogeneous"):
+            continue
+        rows.append({"resolution": r["resolution"], "test": "ungauged", "model": r["model"], "family": spec.family,
+                     "depth_days": spec.depth_days(), "nocarry": False, "strategy": spec.strategy,
+                     "median": r["median"], "ci_low": r["ci_low"], "ci_high": r["ci_high"]})
+    return pd.DataFrame(rows)
+
+
 def fig_depth_carry(ctx, res):
     d = res.get("depth", {})
     s, g = d.get("summary"), d.get("gains")
     if s is None or s.empty:
         return []
+    extra = _main_model_depth_points(res)          # points of the main models, so that every family is complete
+    if not extra.empty:
+        extra = extra[~extra["model"].isin(set(s["model"]))]
+        s = pd.concat([s, extra], ignore_index=True)
+    gm = d.get("gains_main")                       # carry minus reset of the main homogeneous models (paired)
+    if gm is not None and not gm.empty:
+        g = pd.concat([g, gm[~gm["model"].isin(set(g["model"]))]], ignore_index=True) if g is not None else gm
     rows = [r for r in ("daily", "hourly") if not s[(s["resolution"] == r) & (s["test"] == "ungauged")].empty]
     fig, axes = figure(PAGE, 2.3 * len(rows) + 0.1, len(rows), 2)
     lt = letters(2 * len(rows))
@@ -939,7 +967,10 @@ def fig_depth_carry(ctx, res):
            "per batch for the homogeneous strategy and the segment length for the parallel strategy. Dashed lines and "
            "open markers: the same models with the state reset at every segment. Right: per-basin gain from carrying "
            "the state (median and 95 % bootstrap interval); full markers: Holm-corrected Wilcoxon p < 0.05 over the "
-           "depths of a panel. Points of one depth are shifted slightly sideways so that they do not hide each other.")
+           "depths of a panel (the main homogeneous models: over their own comparisons). The main-comparison models "
+           "(FSSTS-LSTM with 365-day and 4320-hour sequences, homogeneous models with one segment per update) are "
+           "scored on the same three seeds. Points of one depth are shifted slightly sideways so that they do not hide "
+           "each other.")
     return save(fig, ctx, "fig03_carry_by_gradient_depth", cap)
 
 
