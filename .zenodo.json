@@ -1,0 +1,49 @@
+{
+  "upload_type": "software",
+  "access_right": "open",
+  "title": "parallel-persistent-lstm: persistent-state training of regional LSTM rainfall-runoff models in NeuralHydrology",
+  "version": "1.0.0",
+  "language": "eng",
+  "license": "bsd-3-clause",
+  "creators": [
+    {
+      "name": "Shah, Majid Hussain",
+      "affiliation": "Department of Geological Sciences, The University of Alabama"
+    },
+    {
+      "name": "Zhang, Yong",
+      "affiliation": "Department of Geological Sciences, The University of Alabama"
+    },
+    {
+      "name": "Frame, Jonathan M.",
+      "affiliation": "Department of Geological Sciences, The University of Alabama"
+    }
+  ],
+  "description": "<p>Code for the manuscript <em>Persistent-state training of regional LSTM rainfall&ndash;runoff models: accuracy, cost and memory at daily and hourly resolution</em> (Shah, Zhang and Frame).</p><p>This is a fork of NeuralHydrology 1.12.0 (Kratzert et al., 2022) that adds persistent-state training of LSTMs: each basin's record is cut into non-overlapping segments that are used in time order, and the final state of one segment is the initial state of the next. Two strategies are implemented: a homogeneous strategy, which updates the weights on consecutive segments of one basin at a time, and a parallel strategy, which updates them on one segment of many basins at once. They are switched on with <code>persistent_state: true</code>, <code>model: persistentlstm</code> and <code>training_strategy: homogeneous</code> or <code>parallel</code>.</p><p>The folder <code>test/test_configs/combined_paper/</code> holds the configuration that defines every experiment of the paper (<code>combined_paper_regimes.yml</code>), the runner <code>combined_paper.py</code>, and the scripts that summarize the runs and draw the figures and tables.</p><p>Data are not included: the hourly forcing and discharge data are available from Gauch et al. (2020, https://doi.org/10.5281/zenodo.4072701) and the CAMELS attributes from Addor et al. (2017).</p>",
+  "keywords": [
+    "LSTM",
+    "rainfall-runoff modeling",
+    "persistent state",
+    "truncated backpropagation through time",
+    "hydrologic memory",
+    "CAMELS",
+    "NeuralHydrology"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "https://github.com/neuralhydrology/neuralhydrology",
+      "relation": "isDerivedFrom",
+      "resource_type": "software"
+    },
+    {
+      "identifier": "https://doi.org/10.21105/joss.04050",
+      "relation": "references",
+      "resource_type": "publication-article"
+    },
+    {
+      "identifier": "https://doi.org/10.5281/zenodo.4072701",
+      "relation": "references",
+      "resource_type": "dataset"
+    }
+  ]
+}
