@@ -1,5 +1,6 @@
 """Special jobs of the combined paper: cost microbenchmark, scaling runs, synthetic basins with known memory (data,
 training, state probes) and the missing-forcing experiment. Called by combined_paper.py."""
+import gc
 import math
 import shutil
 import subprocess
@@ -14,6 +15,7 @@ import cp_setup as S
 
 HERE = Path(__file__).resolve().parent
 STEPS_PER_DAY = {"daily": 1, "hourly": 24, "15min": 96}
+MICROBENCHMARK_DIR = "microbenchmark_v2"
 
 # synthetic basins (CAMELS-US layout), same periods as test_configs/persistent_gap_experiment.py
 SYN_INPUTS = ["PRCP(mm/day)", "SRAD(W/m2)", "Tmax(C)", "Tmin(C)", "Vp(Pa)"]
@@ -27,7 +29,8 @@ SYN_FIT_END = "2005-09-30"      # state probes: fitted on the first 3 test years
 def special_dir(job: dict, out_dir: Path) -> Path:
     kind = job["kind"]
     if kind == "microbenchmark":
-        return out_dir / "cost" / "microbenchmark"
+        # version 2: memory freed between cases and Eq. (2)'s rounding of segments; version 1 stays untouched
+        return out_dir / "cost" / MICROBENCHMARK_DIR
     if kind == "scaling":
         return out_dir / "cost" / "scaling" / job["name"]
     if kind == "synthetic_data":
@@ -70,7 +73,8 @@ def updates_per_epoch_case(case: dict, cfg: dict, n_train: int, rows: int) -> in
     if case["strategy"] == "fssts":
         return math.ceil(n_train * days / rows)                  # one window per day and basin
     if case["strategy"] == "homogeneous":
-        return n_train * math.ceil(total_steps / steps)          # steps = segment x segments per batch
+        # steps = segment x segments per batch; whole segments only, as in training (Eq. 2: K = floor(T / L))
+        return n_train * (total_steps // steps)
     return (total_steps // steps) * math.ceil(n_train / rows)   # parallel: one segment of `rows` basins per batch
 
 
@@ -83,9 +87,19 @@ def microbenchmark(job, device, cfg, out_dir, n_train):
     hidden = int(cfg["model"]["hidden_size"])
     n_in = len(cfg["model"]["dynamic_inputs"]) + len(cfg["model"]["static_attributes"])
     rows_out = []
+    gpu = {"device_name": torch.cuda.get_device_name(dev) if dev.type == "cuda" else "cpu",
+           "device_total_mb": torch.cuda.get_device_properties(dev).total_memory / 2 ** 20 if dev.type == "cuda"
+           else float("nan")}
     for case in mb["cases"]:
         rows = n_train if case["batch"] == "all" else int(case["batch"])
         steps = int(case["steps"])
+        # free everything the previous case left (an out-of-memory case keeps its tensors referenced until here),
+        # so that each case's peak memory is its own
+        x = y = out = loss = None
+        gc.collect()
+        if dev.type == "cuda":
+            torch.cuda.synchronize(dev)
+            torch.cuda.empty_cache()
         torch.manual_seed(0)
         lstm = torch.nn.LSTM(n_in, hidden).to(dev)
         head = torch.nn.Linear(hidden, 1).to(dev)
@@ -122,11 +136,11 @@ def microbenchmark(job, device, cfg, out_dir, n_train):
         rows_out.append({"name": case["name"], "strategy": case["strategy"], "resolution": case["resolution"],
                          "rows": rows, "steps": steps, "status": status, "seconds_per_update": per,
                          "updates_per_epoch": upd, "minutes_per_epoch": per * upd / 60 if times else float("nan"),
-                         "peak_gpu_mb": peak, "device": str(dev)})
+                         "peak_gpu_mb": peak, "device": str(dev), **gpu})
         del lstm, head, opt
         print(f"  {case['name']:45s} {status:14s} {per * 1e3:9.2f} ms/update  {upd:8d} updates/epoch", flush=True)
     pd.DataFrame(rows_out).to_csv(d / "microbenchmark.csv", index=False)
-    mark_done(d, {"device": str(dev)})
+    mark_done(d, {"device": str(dev), **gpu})
 
 
 # ======================================================================================================================
