@@ -329,7 +329,7 @@ the parallel strategy, compared with FSSTS-LSTM and MTS-LSTM on the same data an
   `par-d12-32` (32 basins per batch); options `+nocarry` (ablation), `+burn4` (burn-in over 4 segments), `+diag`
   (state diagnostics); `h` instead of `d` for hourly. A model used by several tests is trained once.
 
-The tests (each lists the models it trains and the evaluations it needs, with the review comment it answers):
+The tests (each lists the models it trains and the evaluations it needs, with the question it answers):
 
 | Test | Priority | What it shows |
 |---|---|---|
@@ -407,16 +407,16 @@ asks where the persistent strategies should beat window training, and tests it f
 settings, with its own split by water year: training Oct 1990-Sep 2010, validation Oct 2010-Sep 2012, test
 Oct 2012-Sep 2014. What it adds:
 
-| | What | Why (reviewer comment) |
+| | What | Why |
 |---|---|---|
-| Basins by regime | `data.regimes`: mutually exclusive groups defined **before training, from training-period data only**, ordered by the time scale of their memory against the input windows (365 d daily, 180 d hourly): multi-year carry-over (`acf_365` >= 0.1, 36 basins), seasonal snow (`frac_snow` >= 0.3), rain-fed groundwater (`baseflow_index` >= 0.65, 38 basins), dry (`aridity` >= 1), flashy (bottom fifth of `memory_days`, little snow: the negative control), intermediate; 40 basins each unless fewer qualify (8 held out per group), spread over `memory_days`; plus the EAAI nonstationary (12) and Pacific-Northwest snow (7) basins | 3, 4: the regimes where memory should matter, a control where it should not, and the two groups of comment 3 |
-| Memory index | `memory_days`: e-folding time of the autocorrelation of standardised daily discharge anomalies, 1990-2010 (the residence time of a linear reservoir); `acf_365`: their one-year autocorrelation | 4: a physical, pre-specified measure of catchment memory |
-| Matched lengths, 5 seeds | segment = FSSTS-LSTM window (365 d, 4320 h), 1 segment per batch; identical settings | 2, 5 |
-| Equal-budget tuning | `tests.tuning`: 4 variants per strategy (learning rate /3, x1, x3, and one budget knob: `+lrd10`, `homog-d365x4`, `+upd10`, 32 basins per batch); each strategy's best chosen on the **validation** period; the test period only reports the choice | 2: every strategy at its best for the same effort |
-| Per-regime and seasonal statistics | every comparison within each regime (Holm over regimes and pairs) and by season; TOST equivalence test (margin 0.02 NSE) for "no difference"; gain vs `memory_days` with a bootstrap interval of Spearman's rho | 3, 4, 5 |
-| Deep and long baselines | FSSTS windows of 90 d to 4 years, homogeneous 4-year gradient depth, carry vs reset at 30 d to 4 years | 4: truncation length, memory persistence, state reset |
-| Synthetic basins | residence times 30-1800 d, with a model deep enough (homogeneous 4 x 365 d) to learn the longest | 4: known memory beyond the window |
-| New figures | regime map, gains by regime, gains by season, accuracy vs training time (frontier), tuning | 3, 4 |
+| Basins by regime | `data.regimes`: mutually exclusive groups defined **before training, from training-period data only**, ordered by the time scale of their memory against the input windows (365 d daily, 180 d hourly): multi-year carry-over (`acf_365` >= 0.1, 36 basins), seasonal snow (`frac_snow` >= 0.3), rain-fed groundwater (`baseflow_index` >= 0.65, 38 basins), dry (`aridity` >= 1), flashy (bottom fifth of `memory_days`, little snow: the negative control), intermediate; 40 basins each unless fewer qualify (8 held out per group), spread over `memory_days`; plus two pre-selected groups of an earlier comparison, nonstationary (12) and Pacific-Northwest snow (7) basins | The regimes where memory should matter, a control where it should not, and the two groups in which an earlier version was less accurate than, or as accurate as, FSSTS-LSTM |
+| Memory index | `memory_days`: e-folding time of the autocorrelation of standardised daily discharge anomalies, 1990-2010 (the residence time of a linear reservoir); `acf_365`: their one-year autocorrelation | A physical, pre-specified measure of catchment memory |
+| Matched lengths, 5 seeds | segment = FSSTS-LSTM window (365 d, 4320 h), 1 segment per batch; identical settings | Only the training strategy differs |
+| Equal-budget tuning | `tests.tuning`: 4 variants per strategy (learning rate /3, x1, x3, and one budget knob: `+lrd10`, `homog-d365x4`, `+upd10`, 32 basins per batch); each strategy's best chosen on the **validation** period; the test period only reports the choice | Every strategy at its best for the same effort |
+| Per-regime and seasonal statistics | every comparison within each regime (Holm over regimes and pairs) and by season; TOST equivalence test (margin 0.02 NSE) for "no difference"; gain vs `memory_days` with a bootstrap interval of Spearman's rho | Where the strategies differ, and whether a small difference is equivalence |
+| Deep and long baselines | FSSTS windows of 90 d to 4 years, homogeneous 4-year gradient depth, carry vs reset at 30 d to 4 years | Truncation length, memory persistence, state reset |
+| Synthetic basins | residence times 30-1800 d, with a model deep enough (homogeneous 4 x 365 d) to learn the longest | Known memory beyond the window |
+| New figures | regime map, gains by regime, gains by season, accuracy vs training time (frontier), tuning | Show the results above |
 
 New model options: `+lrxK` and `+lrdK` (learning-rate schedule x K or / K) and `+updK` (at least K thousand optimizer
 updates, persistent models). New evaluation: `validation` (training basins, validation period; tuning only).

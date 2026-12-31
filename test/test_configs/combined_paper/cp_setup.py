@@ -647,6 +647,12 @@ def draw_regime_basins(cfg: dict, eligible: List[str], out_dir: Path):
     return sorted(train), sorted(held), how, dropped
 
 
+def group_name(name: str) -> str:
+    """Current name of a basin group: output folders made before version 1.0.1 use another prefix for the two
+    pre-selected groups."""
+    return re.sub(r"^[a-z]+_(nonstationary|snow_pnw)$", r"preselected_\1", str(name))
+
+
 def regimes_of(out_dir: Path) -> dict:
     """{basin: regime} of a regime study ({} for other studies)."""
     import pandas as pd
@@ -654,7 +660,8 @@ def regimes_of(out_dir: Path) -> dict:
     if not f.is_file():
         return {}
     df = pd.read_csv(f, dtype={"basin": str})
-    return {b: r for b, r, role in zip(df["basin"], df["regime"], df["role"]) if role in ("train", "ungauged")}
+    return {b: group_name(r) for b, r, role in zip(df["basin"], df["regime"], df["role"])
+            if role in ("train", "ungauged")}
 
 
 def planned_basin_counts(cfg: dict) -> Tuple[int, int]:
@@ -679,6 +686,14 @@ def basin_selection(cfg: dict) -> dict:
                                   "train_period": cfg["periods"]["train"]}, sort_keys=True, default=str))
 
 
+def recorded_selection(record: Path) -> dict:
+    """The selection settings recorded with drawn basin lists, with the current group names."""
+    selection = json.loads(record.read_text())
+    for g in ((selection.get("data") or {}).get("regimes") or {}).get("groups") or []:
+        g["name"] = group_name(g["name"])
+    return selection
+
+
 def set_basins(cfg: dict, out_dir: Path) -> Tuple[List[str], List[str]]:
     """Training and held-out basins, drawn once per output folder (or copied from basin_lists_from) and reused.
     The selection settings are recorded in basin_lists/selection.json; lists drawn under other settings are refused."""
@@ -686,7 +701,7 @@ def set_basins(cfg: dict, out_dir: Path) -> Tuple[List[str], List[str]]:
     train_file, held_file = basin_files(out_dir)
     record = train_file.parent / "selection.json"
     if train_file.is_file() and held_file.is_file():
-        if record.is_file() and json.loads(record.read_text()) != basin_selection(cfg):
+        if record.is_file() and recorded_selection(record) != basin_selection(cfg):
             raise SystemExit(f"The basin selection in the config file (data: {', '.join(SELECTION_KEYS)}, or the "
                              f"training period) differs from the one the basins in {train_file.parent} were drawn "
                              f"with. To draw them again, remove {train_file} and {held_file}; or use another "

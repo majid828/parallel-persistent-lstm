@@ -10,7 +10,7 @@
 #     (data.regimes), ordered by the time scale of their memory against the input windows (365 d daily, 180 d
 #     hourly): multi-year carry-over (acf_365 >= 0.1), seasonal snow, rain-fed groundwater (baseflow index >= 0.65),
 #     dry, flashy (the negative control: short memory, where carrying a state should not help) and intermediate, plus
-#     the EAAI manuscript's nonstationary and Pacific-Northwest snow basins (the two groups of reviewer comment 3).
+#     two pre-selected groups of an earlier comparison: nonstationary and Pacific-Northwest snow basins.
 #     memory_days = e-folding time of the autocorrelation of standardised daily discharge anomalies, acf_365 = their
 #     autocorrelation one year later, both 1990-2010; the CAMELS baseflow index is computed over 1989-2009.
 #   - Matched lengths in the main comparison (segment = FSSTS-LSTM input window, 1 segment per batch), 5 seeds.
@@ -26,7 +26,7 @@
 #   python test/test_configs/combined_paper/combined_paper.py run     --config $C --out-dir ~/combined_paper_regimes --gpus 0 1
 #   python test/test_configs/combined_paper/combined_paper.py results --config $C --out-dir ~/combined_paper_regimes
 #
-# Reviewer comments (EAAI-26-17830, Reviewer #2) and the tests that answer them: see 'answers' in every test below and
+# The question that each test answers: see 'answers' in every test below and
 # the README section "The regime study".
 #
 # Model names: see combined_paper.yml. New options: +lrxK / +lrdK (learning-rate schedule x K or / K), +updK (at least
@@ -44,12 +44,12 @@ data:
   regimes:
     stratify_by: memory_days
     groups:
-      - name: eaai_nonstationary     # comment 3: where FSSTS-LSTM beat the persistent LSTM in the EAAI manuscript
+      - name: preselected_nonstationary  # where FSSTS-LSTM beat the persistent LSTM in an earlier comparison
         members: ["02096846", "04063700", "09065500", "04057510", "09066200", "08014500", "12082500", "12013500",
                   "12189500", "14185000", "12035000", "13331500"]
         basins: 12
         ungauged: 0
-      - name: eaai_snow_pnw          # comment 3: where both were nearly identical (Pacific Northwest snow basins)
+      - name: preselected_snow_pnw   # where both were nearly identical (Pacific Northwest snow basins)
         members: ["12040500", "12054000", "12056500", "12073500", "14138900", "14141500", "14154500"]
         basins: 7
         ungauged: 0
@@ -126,13 +126,13 @@ main_models:
 tests:
   main:
     priority: 1
-    answers: "Comments 2, 3, 5: both strategies against FSSTS-LSTM and MTS-LSTM, identical settings, 5 seeds"
+    answers: "Both strategies against FSSTS-LSTM and MTS-LSTM, identical settings, 5 seeds"
     models: main_models
     evaluate: [gauged, ungauged]
 
   tuning:
     priority: 1
-    answers: "Comment 2: each strategy at its best for the same tuning budget (4 variants), chosen on validation"
+    answers: "Each strategy at its best for the same tuning budget (4 variants), chosen on validation"
     seeds: 3
     # 4 variants per strategy: learning rate x1/3, x1, x3 and one budget knob of the strategy itself
     models:
@@ -153,7 +153,7 @@ tests:
 
   depth_and_carry:
     priority: 1
-    answers: "Comments 2, 4: state carried vs reset at several truncation lengths; how long a window FSSTS needs"
+    answers: "State carried vs reset at several truncation lengths; how long a window FSSTS needs"
     seeds: 3
     models:
       daily:
@@ -172,7 +172,7 @@ tests:
 
   state_age:
     priority: 1
-    answers: "Comment 5: staleness of reused states and its effect on stability and accuracy"
+    answers: "Staleness of reused states and its effect on stability and accuracy"
     seeds: 3
     diagnostics: {probes_per_epoch: 20, n_basins: 8}
     sampler_basins: [train, 413]
@@ -189,7 +189,7 @@ tests:
 
   memory_horizon:
     priority: 1
-    answers: "Comment 4: how much past information each model uses (evaluation only)"
+    answers: "How much past information each model uses (evaluation only)"
     seeds: 3
     models: {daily: [par-d365-all, homog-d365x1, fssts-d365], hourly: [par-h4320-all, homog-h4320x1, fssts-h4320]}
     basins: ungauged
@@ -199,7 +199,7 @@ tests:
 
   train_deploy:
     priority: 1
-    answers: "Comment 3 (practical value): NextGen runs the LSTM state forward; models trained with windows are not"
+    answers: "NextGen runs the LSTM state forward; models trained with windows are not"
     seeds: 3
     models: {daily: [fssts-d365, homog-d365x1, par-d365-all], hourly: [fssts-h4320, homog-h4320x1, par-h4320-all]}
     basins: ungauged
@@ -207,7 +207,7 @@ tests:
 
   cost:
     priority: 1
-    answers: "Comment 3: training time, GPU memory, time to accuracy, scaling with basins and resolution"
+    answers: "Training time, GPU memory, time to accuracy, scaling with basins and resolution"
     microbenchmark:
       repeats: 20
       epoch_basins: 413
@@ -233,7 +233,7 @@ tests:
 
   where_it_helps:
     priority: 1
-    answers: "Comment 4: does the gain grow with catchment memory (dose-response over every gauged basin)?"
+    answers: "Does the gain grow with catchment memory (dose-response over every gauged basin)?"
     basins: gauged
     attributes: [memory_days, acf_365, baseflow_index, frac_snow, aridity, p_seasonality, high_prec_freq,
                  geol_permeability, area_gages2]
@@ -251,7 +251,7 @@ tests:
 
   synthetic_memory:
     priority: 1
-    answers: "Comment 4: KNOWN residence times beyond the 365-day window: who recovers them, does the state store them?"
+    answers: "KNOWN residence times beyond the 365-day window: who recovers them, does the state store them?"
     residence_times: [30, 90, 365, 900, 1800]
     basins_per_group: 16
     models: [fssts-d365, par-d365-all, par-d365-all+nocarry, homog-d365x4]   # homog x4: gradient depth 1460 d

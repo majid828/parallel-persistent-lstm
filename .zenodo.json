@@ -2,7 +2,7 @@
   "upload_type": "software",
   "access_right": "open",
   "title": "parallel-persistent-lstm: persistent-state training of regional LSTM rainfall-runoff models in NeuralHydrology",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "language": "eng",
   "license": "bsd-3-clause",
   "creators": [
