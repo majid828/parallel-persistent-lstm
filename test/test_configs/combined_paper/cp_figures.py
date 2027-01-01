@@ -240,7 +240,7 @@ def short(model_id: str) -> str:
     if s.strategy == "homogeneous":
         base = f"Homogeneous, {L} × {s.batch}"
     elif s.strategy == "parallel":
-        base = f"Parallel, {L}, {'all basins' if s.n_basins is None else f'{s.n_basins} basins'} per batch"
+        base = f"Parallel, {L}, {'all basins' if s.n_basins is None else f'{s.n_basins} basins'} per update"
     elif s.strategy == "fssts":
         base = f"FSSTS-LSTM, {L} sequence"
     else:
@@ -803,7 +803,7 @@ def fig_state_age_samplers(ctx, res):
                              zorder=3)
     log_axis(ax, "x", base=2)
     log_axis(ax, "y")
-    ax.set_xlabel("Basins per batch (parallel strategy)")
+    ax.set_xlabel("Basins per update (parallel strategy)")
     ax.set_ylabel("State age (optimizer updates)")
     ax.margins(x=0.04)
     legend_above(fig, h_par + h_hom, ncol=2)
@@ -811,7 +811,7 @@ def fig_state_age_samplers(ctx, res):
            "and the one that uses it), from the repository's samplers for one epoch of "
            f"{int(df['segment_days'].iloc[0]) if 'segment_days' in df.columns else 12}-day segments over the "
            f"training period ({period_text(ctx.cfg, 'train')}). Lines: mean; bands: 5–95 % range (this study's "
-           "basin count). The parallel strategy's state age falls as 1/(basins per batch); the homogeneous "
+           "basin count). The parallel strategy's state age falls as 1/(basins per update); the homogeneous "
            "strategy's grows with the number of training basins.")
     return save(fig, ctx, "fig01_state_age_of_samplers", cap)
 
@@ -964,7 +964,7 @@ def fig_depth_carry(ctx, res):
                          [handle(f) for f in fams_seen if f == "fssts"], sig_handles()])
     cap = ("Left: median NSE over held-out basins (95 % bootstrap interval) against gradient depth, the length of "
            "history that back-propagation sees: the input sequence for FSSTS-LSTM, segment length × consecutive segments "
-           "per batch for the homogeneous strategy and the segment length for the parallel strategy. Dashed lines and "
+           "per update for the homogeneous strategy and the segment length for the parallel strategy. Dashed lines and "
            "open markers: the same models with the state reset at every segment. Right: per-basin gain from carrying "
            "the state (median and 95 % bootstrap interval); full markers: Holm-corrected Wilcoxon p < 0.05 over the "
            "depths of a panel (the main homogeneous models: over their own comparisons). The main-comparison models "
@@ -1015,8 +1015,8 @@ def fig_staleness(ctx, res):
         models = sorted(d["model"].unique(), key=key)
         bins = np.unique(np.round(np.logspace(0, np.log10(max(2, d["state_age"].max()) + 1), 14)))
         d = d.assign(one_minus_cos=(1 - d["grad_cos"]).clip(lower=1e-12))
-        for ax, col, ylabel, letter in ((axes[0, 0], "h_gap", "Relative gap, cached vs fresh h", "a"),
-                                        (axes[0, 1], "one_minus_cos", "1 − cosine, cached vs fresh gradient", "b")):
+        for ax, col, ylabel, letter in ((axes[0, 0], "h_gap", "Relative gap, stored vs recomputed h", "a"),
+                                        (axes[0, 1], "one_minus_cos", "1 − cosine, stored vs recomputed gradient", "b")):
             for m in models:
                 sub = d[d["model"] == m]
                 if sub["burn_in"].iloc[0]:
@@ -1084,7 +1084,7 @@ def fig_staleness(ctx, res):
         value_ticks(ax, bpb, labels=[f"{int(b)} (all)" if b >= ctx.n_train else f"{int(b)}" for b in bpb])
         ax.margins(x=0.08)
         grid(ax)
-        ax.set_xlabel("Basins per batch (parallel strategy)")
+        ax.set_xlabel("Basins per update (parallel strategy)")
         ax.set_ylabel("Median NSE, held-out basins")
         panel(ax, "d")
     else:
@@ -1095,12 +1095,12 @@ def fig_staleness(ctx, res):
         handles.append(Line2D([], [], color=st["color"], ls=st["ls"], marker=st["marker"], ms=4.5, label=short(m)))
     handles.append(Line2D([], [], color=GREY, ls=":", lw=0.8, label="learning-rate drop"))
     legend_above(fig, handles, ncol=3)
-    cap = ("Staleness of reused states (daily models). (a) Relative difference between the cached initial state h of a "
+    cap = ("Staleness of reused states (daily models). (a) Relative difference between the stored initial state h of a "
            "segment and the state recomputed with the current weights, against the state's age; (b) 1 − cosine "
            "similarity of the gradients computed from the two states; lines: median in logarithmic bins of age, bands: "
            "interquartile range. (c) Median relative gap per epoch. (d) Median NSE over held-out basins (95 % bootstrap "
-           "interval) of parallel models with different numbers of basins per batch (state age ≈ training basins / "
-           "basins per batch), with burn-in variants shifted slightly to the right; horizontal line and band: the "
+           "interval) of parallel models with different numbers of basins per update (state age ≈ training basins / "
+           "basins per update), with burn-in variants shifted slightly to the right; horizontal line and band: the "
            "homogeneous model.")
     return save(fig, ctx, "fig04_staleness_of_reused_states", cap)
 
@@ -1938,8 +1938,8 @@ def fig_accuracy_vs_cost(ctx, res):
 
 def tuning_label(model_id: str) -> str:
     s = S.parse_model(model_id)
-    opts = [o for o in (f"{s.n_basins} basins per batch" if s.strategy == "parallel" and s.n_basins else "",
-                        f"{s.batch} segments per batch" if s.strategy == "homogeneous" and s.batch > 1 else "",
+    opts = [o for o in (f"{s.n_basins} basins per update" if s.strategy == "parallel" and s.n_basins else "",
+                        f"{s.batch} segments per update" if s.strategy == "homogeneous" and s.batch > 1 else "",
                         f"LR ×{s.lr_x:g}" if s.lr_x > 1 else "", f"LR ÷{s.lr_d:g}" if s.lr_d > 1 else "",
                         f"≥ {s.upd}k updates" if s.upd else "") if o]
     return f"{STYLE[s.family]['short']}, " + (", ".join(opts) if opts else "as in the main comparison")
@@ -1984,7 +1984,7 @@ def fig_tuning(ctx, res):
            "the gauged basins in the validation period (markers; filled: the variant chosen for its strategy) and in "
            f"the test period ({period_text(ctx.cfg, 'test')}, vertical bars). Variants differ from the models of the "
            "main comparison only in what the label names: learning rate (LR, multiplied or divided), a minimum number of "
-           "weight updates, basins per batch (parallel) or consecutive segments per batch (homogeneous).")
+           "weight updates, basins per update (parallel) or consecutive segments per update (homogeneous).")
     return save(fig, ctx, "fig15_tuning", cap)
 
 
@@ -2080,7 +2080,11 @@ MISSING_ROWS = [  # (test, trained model, rule at evaluation, label, group)
 
 def fig_missing(ctx, res):
     from matplotlib.lines import Line2D
-    d = res.get("missing", {}).get("per_basin")
+    m = res.get("missing", {})
+    d = m.get("per_basin_common")               # every row scored on the days that all rows have
+    common = d is not None and not d.empty
+    if not common:
+        d = m.get("per_basin")
     if d is None or d.empty:
         return []
     rows = [m for m in MISSING_ROWS if not d[(d["test"] == m[0]) & (d["model"] == m[1]) &
@@ -2123,5 +2127,6 @@ def fig_missing(ctx, res):
            "model and the rule at a gap: carry (time steps with missing forcing are skipped and the state is carried "
            "across them) or reset (segments with missing forcing are left out and the basin restarts from a zero "
            "state after the gap). Complete test forcing isolates the effect of gaps in training; gaps "
-           "with each model's own rule show the whole pipeline; the reference model with each rule isolates the rule.")
+           "with each model's own rule show the whole pipeline; the reference model with each rule isolates the rule."
+           + (" Every row is scored on the days that all rows have." if common else ""))
     return save(fig, ctx, "figS3_missing_forcing", cap)
