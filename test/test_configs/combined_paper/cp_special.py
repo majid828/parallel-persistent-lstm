@@ -34,12 +34,19 @@ def special_dir(job: dict, out_dir: Path) -> Path:
     if kind == "scaling":
         return out_dir / "cost" / "scaling" / job["name"]
     if kind == "synthetic_data":
-        return out_dir / "synthetic" / "data"
+        return out_dir / synthetic_root_name(job) / "data"
     if kind == "synthetic_run":
-        return out_dir / "synthetic" / "runs" / job["name"]
+        return out_dir / synthetic_root_name(job) / "runs" / job["name"]
     if kind == "missing_forcing":
         return out_dir / "missing_forcing"
+    if kind == "swe_probe":
+        return out_dir / "swe_probe" / job["name"]
     raise ValueError(kind)
+
+
+def synthetic_root_name(job: dict) -> str:
+    """Folder of a synthetic experiment: 'synthetic' (known groundwater memory), 'synthetic_snow' (known snowpack)."""
+    return "synthetic_snow" if job.get("test") == "synthetic_snow" else "synthetic"
 
 
 def special_done(job: dict, cfg: dict, out_dir: Path) -> bool:
@@ -59,8 +66,8 @@ def mark_done(d: Path, info: dict):
 
 def run_special(job: dict, device: int, cfg: dict, out_dir: Path, n_train: int):
     {"microbenchmark": microbenchmark, "scaling": scaling, "synthetic_data": synthetic_data,
-     "synthetic_run": synthetic_run, "missing_forcing": missing_forcing}[job["kind"]](job, device, cfg, out_dir,
-                                                                                       n_train)
+     "synthetic_run": synthetic_run, "missing_forcing": missing_forcing,
+     "swe_probe": swe_probe}[job["kind"]](job, device, cfg, out_dir, n_train)
 
 
 # ======================================================================================================================
@@ -205,7 +212,7 @@ def simulate_memory_basin(rng, dates: pd.DatetimeIndex, tau: float):
     spin = max(5, int(math.ceil(6 * tau / 365)))
     n_spin = 365 * spin
     n = len(dates) + n_spin
-    doy = np.concatenate([np.tile(np.arange(1, 366), spin), dates.dayofyear.to_numpy()])
+    doy = np.concatenate([np.tile(np.arange(1, 366), spin), dates.day_of_year.to_numpy()])
     p = {"elev": rng.uniform(100, 3000), "amp": rng.uniform(6, 14), "smax": rng.uniform(80, 300),
          "ddf": rng.uniform(2, 5), "p_mean": rng.uniform(1.5, 5.0), "quick": rng.uniform(0.05, 0.15),
          "perc": rng.uniform(0.04, 0.08), "tau_g": float(tau)}
@@ -253,37 +260,112 @@ def simulate_memory_basin(rng, dates: pd.DatetimeIndex, tau: float):
     return forcing, pd.Series(q[sl], index=dates), attrs, stores, p
 
 
+def simulate_snow_basin(rng, dates: pd.DatetimeIndex, cold: float):
+    """Daily forcing, discharge and true stores of one synthetic SNOW basin: the basins of simulate_memory_basin made
+    `cold` degrees colder (and kept below 1500 m), with a short groundwater residence time (20-60 days), so that the
+    memory that matters is the snowpack, built up over the winter and melted in spring (degree-day melt). The longer
+    the winter, the longer the snowpack carries information from the accumulation to the melt season; with a 90-day
+    window or segment (the daily analogue of the 180-day hourly one) that span exceeds the window for cold >= 4.
+    Snow left in September melts, so that no basin keeps a perennial snowpack."""
+    spin = 5
+    n_spin = 365 * spin
+    n = len(dates) + n_spin
+    doy = np.concatenate([np.tile(np.arange(1, 366), spin), dates.day_of_year.to_numpy()])
+    p = {"elev": rng.uniform(200, 1500), "amp": rng.uniform(8, 14), "smax": rng.uniform(80, 300),
+         "ddf": rng.uniform(2, 5), "p_mean": rng.uniform(1.5, 5.0), "quick": rng.uniform(0.05, 0.15),
+         "perc": rng.uniform(0.04, 0.08), "tau_g": rng.uniform(20, 60), "cold": float(cold)}
+    season = np.sin(2 * np.pi * (doy - 110) / 365.25)
+    t_mean = (rng.uniform(8, 14) - p["cold"] - 0.0065 * (p["elev"] - 500) + p["amp"] * season
+              + _ar1(rng, n, 0.8, 3.0))
+    tmax = t_mean + rng.uniform(4, 7) + _ar1(rng, n, 0.5, 1.0)
+    tmin = t_mean - rng.uniform(4, 7) + _ar1(rng, n, 0.5, 1.0)
+    climate = 1.0 + 0.35 * _ar1(rng, n, 1 - 1 / 700, 1.0)
+    p_wet = np.clip(0.3 + 0.15 * np.sin(2 * np.pi * (doy - 20) / 365.25 + rng.uniform(0, 2 * np.pi)), 0.05, 0.9)
+    wet = np.zeros(n, dtype=bool)
+    for t in range(1, n):
+        wet[t] = rng.random() < (p_wet[t] + 0.25 if wet[t - 1] else p_wet[t] - 0.05)
+    prcp = np.where(wet, rng.gamma(0.8, p["p_mean"] / (0.8 * max(p_wet.mean(), 0.1)), n), 0.0) * np.clip(climate, 0.2,
+                                                                                                          None)
+    srad = np.clip(200 + 120 * np.sin(2 * np.pi * (doy - 80) / 365.25) - 60 * wet + _ar1(rng, n, 0.3, 20), 10, None)
+    vp = 611 * np.exp(17.27 * tmin / (tmin + 237.3))
+    swe, soil, gw = 0.0, p["smax"] / 2, p["tau_g"] * p["p_mean"] * 0.3 * p["perc"] / 0.06
+    q, s_swe, s_soil, s_gw = (np.empty(n) for _ in range(4))
+    for t in range(n):
+        snow = prcp[t] if t_mean[t] < 0 else 0.0
+        rain = prcp[t] - snow
+        swe += snow
+        melt = min(swe, p["ddf"] * max(t_mean[t], 0.0))
+        if 244 <= doy[t] <= 273:                # no perennial snow: what is left in September melts (<= 20 mm/day)
+            melt = max(melt, min(swe, 20.0))
+        swe -= melt
+        inflow = rain + melt
+        quick = p["quick"] * inflow
+        soil += inflow - quick
+        soil -= max(0.0, 0.15 * (t_mean[t] + 5)) * soil / p["smax"]
+        perc = p["perc"] * soil
+        soil -= perc
+        over = max(0.0, soil - p["smax"])
+        soil -= over
+        gw += perc
+        base = gw / p["tau_g"]
+        gw -= base
+        q[t] = quick + over + base
+        s_swe[t], s_soil[t], s_gw[t] = swe, soil, gw
+    sl = slice(n_spin, n)
+    forcing = pd.DataFrame({"PRCP(mm/day)": prcp[sl], "SRAD(W/m2)": srad[sl], "Tmax(C)": tmax[sl],
+                            "Tmin(C)": tmin[sl], "Vp(Pa)": vp[sl]}, index=dates)
+    stores = pd.DataFrame({"swe": s_swe[sl], "soil": s_soil[sl], "gw": s_gw[sl], "q": q[sl]}, index=dates)
+    attrs = {"elev_mean": p["elev"], "slope_mean": 100 * p["quick"], "geol_porostiy": p["perc"],
+             "area_gages2": rng.uniform(100, 2000)}
+    snow_days = float((s_swe[sl] > 1.0).mean() * 365.25)
+    return forcing, pd.Series(q[sl], index=dates), attrs, stores, dict(p, snow_days_per_year=snow_days)
+
+
+def synthetic_groups(test: str, t: dict) -> list:
+    """(label, value) of the basin groups of a synthetic experiment: residence times (synthetic_memory, label
+    tau<days>) or how much colder than the groundwater basins the snow basins are (synthetic_snow, label cold<C>)."""
+    if test == "synthetic_snow":
+        return [(f"cold{c}", float(c)) for c in t["cold_offsets"]]
+    return [(f"tau{tau}", float(tau)) for tau in t["residence_times"]]
+
+
 def synthetic_data(job, device, cfg, out_dir, n_train):
     sys.path.insert(0, str(HERE.parent))
     from persistent_gap_experiment import write_camels
-    t = cfg["tests"]["synthetic_memory"]
-    root = out_dir / "synthetic"
+    test = job.get("test", "synthetic_memory")
+    t = cfg["tests"][test]
+    root = out_dir / synthetic_root_name(job)
     d = special_dir(job, out_dir)
     if d.exists():
         shutil.rmtree(d)
     dates = pd.date_range(*SYN_DATA, freq="D")
-    rng = np.random.default_rng(2026)
+    rng = np.random.default_rng(2026 if test == "synthetic_memory" else 2027)
     basins, params = {}, {}
     (root / "truth").mkdir(parents=True, exist_ok=True)
-    for g, tau in enumerate(t["residence_times"]):
+    for g, (label, value) in enumerate(synthetic_groups(test, t)):
         group = []
         for i in range(int(t["basins_per_group"])):
-            basin = f"8{g:02d}{i:05d}"
-            forcing, q, attrs, stores, p = simulate_memory_basin(rng, dates, float(tau))
+            basin = f"{8 if test == 'synthetic_memory' else 7}{g:02d}{i:05d}"
+            if test == "synthetic_snow":
+                forcing, q, attrs, stores, p = simulate_snow_basin(rng, dates, value)
+            else:
+                forcing, q, attrs, stores, p = simulate_memory_basin(rng, dates, value)
             basins[basin] = (forcing, q, attrs)
-            params[basin] = dict(p, group=int(tau))
+            params[basin] = dict(p, group=label)
             stores.to_csv(root / "truth" / f"{basin}.csv", index_label="date")
             group.append(basin)
-        (root / f"basins_tau{tau}.txt").write_text("\n".join(group) + "\n")
+        name = f"basins_{label}.txt"
+        (root / name).write_text("\n".join(group) + "\n")
     write_camels(d, basins)
     pd.DataFrame(params).T.to_csv(root / "basin_parameters.csv", index_label="basin")
-    mark_done(d, {"residence_times": t["residence_times"], "basins_per_group": t["basins_per_group"]})
+    mark_done(d, {"groups": [lab for lab, _ in synthetic_groups(test, t)],
+                  "basins_per_group": t["basins_per_group"]})
 
 
-def synthetic_cfg(cfg: dict) -> dict:
+def synthetic_cfg(cfg: dict, test: str = "synthetic_memory") -> dict:
     """The combined-paper config with the synthetic data set (daily CAMELS-US layout) in place of the real one."""
     import copy
-    t = cfg["tests"]["synthetic_memory"]
+    t = cfg["tests"][test]
     c = copy.deepcopy(cfg)
     c["periods"] = copy.deepcopy(SYN_PERIODS)
     c["model"].update({"dataset": "camels_us", "forcings": ["nldas"], "dynamic_inputs": list(SYN_INPUTS),
@@ -300,14 +382,15 @@ def synthetic_run(job, device, cfg, out_dir, n_train):
     from neuralhydrology.nh_run import eval_run, start_run
     from ruamel.yaml import YAML
     spec = job["spec"] if isinstance(job["spec"], S.Spec) else S.parse_model(job["spec"])
-    root = out_dir / "synthetic"
+    root = out_dir / synthetic_root_name(job)
     d = special_dir(job, out_dir)
     if d.exists():
         shutil.rmtree(d)
     d.mkdir(parents=True)
-    basin_file = root / f"basins_tau{job['tau']}.txt"
+    group = job.get("group", f"tau{job.get('tau')}")
+    basin_file = root / f"basins_{group}.txt"
     n = len(S.read_basins(basin_file))
-    c = synthetic_cfg(cfg)
+    c = synthetic_cfg(cfg, job.get("test", "synthetic_memory"))
     nh = S.nh_config(spec, int(job["seed"]), c, n)
     if spec.strategy == "fssts":
         nh["batch_size"] = 256
@@ -325,8 +408,8 @@ def synthetic_run(job, device, cfg, out_dir, n_train):
     eval_run(run_dir=run, period="test", epoch=None, gpu=device)
     nse = test_nse(run)
     r2 = probe_states(run, spec, root)
-    mark_done(d, {"tau": job["tau"], "model": spec.id, "seed": job["seed"], "train_seconds": seconds,
-                  "nse": nse, "probe_r2": r2, "run": str(run)})
+    mark_done(d, {"tau": job.get("tau"), "group": group, "model": spec.id, "seed": job["seed"],
+                  "train_seconds": seconds, "nse": nse, "probe_r2": r2, "run": str(run)})
 
 
 def test_nse(run: Path) -> dict:
@@ -395,7 +478,7 @@ def cell_states(lstm, x, spec: S.Spec, L: int) -> np.ndarray:
     T = x.shape[0]
     H = lstm.hidden_size
     if spec.strategy == "fssts":
-        w = 365
+        w = int(L)                          # the state at the end of the model's own input window
         out = np.full((T, H), np.nan, dtype=np.float32)
         idx = np.arange(w - 1, T)
         for chunk in np.array_split(idx, max(1, len(idx) // 256)):
@@ -444,6 +527,146 @@ def ridge_r2(states, truths, lam: float = 1e-2) -> dict:
         pred = Xs1 @ w
         out[k] = float(1 - np.sum((yt - pred) ** 2) / np.sum((yt - yt.mean()) ** 2))
     return out
+
+
+# ======================================================================================================================
+# Does the cell state track real snow water equivalent? (UA SWE, NSIDC-0719)
+# ======================================================================================================================
+def snow_basins(cfg: dict, out_dir: Path, min_frac_snow: float) -> list:
+    """(basin, role) of every training and held-out basin with CAMELS frac_snow >= min_frac_snow."""
+    train_file, held_file = S.basin_files(out_dir)
+    table, _ = S.attribute_table(Path(cfg["data"]["data_dir"]).expanduser(), ["frac_snow"])
+    out = []
+    for role, f in (("gauged", train_file), ("ungauged", held_file)):
+        for b in S.read_basins(f):
+            if b in table.index and float(table.at[b, "frac_snow"]) >= min_frac_snow:
+                out.append((b, role))
+    return out
+
+
+def daily_cell_states(model, data, spec: S.Spec, L: int, steps_per_day: int, device) -> np.ndarray:
+    """Cell state at the end of every day of the loaded stream [days, H]. Persistent models: one continuous state
+    from the first loaded step (the warm-up year); FSSTS-LSTM: the state at the end of its own input window that ends
+    with the day's last step (as the model is run for that prediction)."""
+    import torch
+    with torch.no_grad():
+        x = model.embedding_net(data)                                   # [T, 1, F]
+        lstm = model.lstm
+        T, H = x.shape[0], lstm.hidden_size
+        n_days = T // steps_per_day
+        ends = np.arange(1, n_days + 1) * steps_per_day - 1              # index of each day's last step
+        out = np.full((n_days, H), np.nan, dtype=np.float32)
+        if spec.strategy == "fssts":
+            ok = np.where(ends >= L - 1)[0]
+            for chunk in np.array_split(ok, max(1, int(math.ceil(len(ok) / 32)))):
+                if not len(chunk):
+                    continue
+                windows = torch.stack([x[ends[i] - L + 1:ends[i] + 1, 0] for i in chunk], dim=1)   # [L, n, F]
+                _, (_, cn) = lstm(windows)
+                out[chunk] = cn[-1].float().cpu().numpy()
+            return out
+        h = torch.zeros(1, 1, H, device=x.device)
+        c = torch.zeros(1, 1, H, device=x.device)
+        for d in range(n_days):
+            _, (h, c) = lstm(x[d * steps_per_day:(d + 1) * steps_per_day], (h, c))
+            out[d] = c[-1, 0].float().cpu().numpy()
+        return out
+
+
+def swe_probe(job, device, cfg, out_dir, n_train):
+    """Ridge probe of one trained model's cell state on basin-mean daily SWE in every snow basin: states and SWE
+    standardized per basin on the fit years, pooled over basins; R^2 on the later years (pooled and per basin)."""
+    import torch
+    import combined_paper as CP
+    from neuralhydrology.datasetzoo import get_dataset
+    from neuralhydrology.datautils.utils import load_scaler
+    from neuralhydrology.modelzoo import get_model
+    from neuralhydrology.utils.config import Config
+    t = cfg["tests"]["swe_probe"]
+    spec, seed, res = job["spec"], int(job["seed"]), job["resolution"]
+    spec = spec if isinstance(spec, S.Spec) else S.parse_model(spec)
+    d = special_dir(job, out_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    run, _ = CP.find_training(out_dir, spec, seed, cfg, n_train, None, need="trained")
+    if run is None:
+        raise RuntimeError(f"{spec.id} seed {seed} is not trained")
+    swe_dir = Path(t["swe_dir"]).expanduser()
+    c = Config(run / "config.yml")
+    dev = torch.device(f"cuda:{device}" if torch.cuda.is_available() and device is not None and device >= 0 else "cpu")
+    model = get_model(c).to(dev)
+    model.load_state_dict(torch.load(run / f"model_epoch{c.epochs:03d}.pt", map_location=dev))
+    model.eval()
+    freq = S.FREQ[res]
+    spd = S.STEPS_PER_DAY[res]
+    L = int(list(c.seq_length.values())[0]) if isinstance(c.seq_length, dict) else int(c.seq_length)
+    warm = 365 * spd if spec.persistent else L
+    dc = Config(run / "config.yml")
+    dc.update_config({"model": "cudalstm", "persistent_state": False, "training_strategy": "homogeneous",
+                      "ablate_state_carry": False, "persistent_burn_in_windows": 0,
+                      "state_diagnostics_probes_per_epoch": 0, "non_overlapping_sequences": False,
+                      "eval_warmup_steps": 0, "eval_warmup_from_preceding_period": False,
+                      "seq_length": {freq: warm + 1}, "predict_last_n": {freq: 1}, "seq_stride": 1,
+                      "use_frequencies": [freq], "test_basin_file": str(S.basin_files(out_dir)[0])})
+    scaler = load_scaler(run)
+    fit_end = pd.Timestamp(t.get("fit_end", "2015-09-30"))
+    start = pd.Timestamp(S.date(cfg["periods"]["test"][0]))
+    states, truths, names = [], [], []
+    for basin, role in snow_basins(cfg, out_dir, float(t.get("min_frac_snow", 0.3))):
+        f = swe_dir / f"{basin}.csv"
+        if not f.is_file():
+            continue
+        ds = get_dataset(cfg=dc, is_train=False, period="test", basin=basin, scaler=scaler)
+        if basin not in ds._x_d:
+            continue
+        x_d = {k: v.unsqueeze(0).to(dev) for k, v in ds._x_d[basin][freq].items()}
+        data = {"x_d": x_d}
+        if ds._attributes:
+            data["x_s"] = ds._attributes[basin].unsqueeze(0).to(dev)
+        dates = pd.DatetimeIndex(np.asarray(ds._dates[basin][freq]).reshape(-1))
+        cell = daily_cell_states(model, data, spec, L, spd, dev)
+        days = dates[np.arange(1, len(cell) + 1) * spd - 1].floor("D")
+        swe = pd.read_csv(f, index_col=0, parse_dates=True).iloc[:, 0].reindex(days)
+        keep = (days >= start) & np.isfinite(cell).all(axis=1) & swe.notna().to_numpy()
+        if keep.sum() < 365:
+            continue
+        states.append(pd.DataFrame(cell[keep], index=days[keep]))
+        truths.append(swe[keep].to_numpy(float))
+        names.append((basin, role))
+    pooled, per_basin = swe_ridge_r2(states, truths, fit_end)
+    S.dump_json(d / "probe.json", {"model": spec.id, "seed": seed, "resolution": res, "run": str(run),
+                                   "pooled_r2": pooled, "n_basins": len(names),
+                                   "per_basin": {b: {"role": r, "r2": v} for (b, r), v in zip(names, per_basin)}})
+    mark_done(d, {"model": spec.id, "seed": seed, "pooled_r2": pooled, "n_basins": len(names)})
+
+
+def swe_ridge_r2(states, truths, fit_end, lam: float = 1e-2):
+    """Pooled ridge probe (cell state -> SWE), both standardized per basin on the fit days; R^2 on the later days,
+    pooled and per basin (NaN where a basin has no SWE variance in its scoring days)."""
+    xf, xs, yf, ys = [], [], [], []
+    for st, y in zip(states, truths):
+        y = np.asarray(y, dtype=float)
+        fit = st.index <= fit_end
+        if fit.sum() < 30 or (~fit).sum() < 30:
+            xf.append(np.empty((0, st.shape[1]))); xs.append(np.empty((0, st.shape[1])))
+            yf.append(np.empty(0)); ys.append(np.empty(0))
+            continue
+        mu, sd = st[fit].mean(), st[fit].std().replace(0, 1)
+        z = ((st - mu) / sd).to_numpy()
+        m, s = y[fit].mean(), y[fit].std()
+        s = s if s > 0 else 1.0
+        xf.append(z[fit]); xs.append(z[~fit]); yf.append((y[fit] - m) / s); ys.append((y[~fit] - m) / s)
+    X = np.vstack([a for a in xf if len(a)]) if any(len(a) for a in xf) else None
+    if X is None:
+        return float("nan"), [float("nan")] * len(states)
+    X1 = np.hstack([X, np.ones((len(X), 1))])
+    y = np.concatenate(yf)
+    w = np.linalg.solve(X1.T @ X1 + lam * len(X1) * np.eye(X1.shape[1]), X1.T @ y)
+    preds = [np.hstack([a, np.ones((len(a), 1))]) @ w if len(a) else np.empty(0) for a in xs]
+    yt, pt = np.concatenate(ys), np.concatenate(preds)
+    pooled = float(1 - np.sum((yt - pt) ** 2) / np.sum((yt - yt.mean()) ** 2)) if len(yt) else float("nan")
+    per = [float(1 - np.sum((a - b) ** 2) / np.sum((a - a.mean()) ** 2)) if len(a) > 30 and np.std(a) > 0
+           else float("nan") for a, b in zip(ys, preds)]
+    return pooled, per
 
 
 # ======================================================================================================================

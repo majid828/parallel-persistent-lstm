@@ -42,10 +42,12 @@ def test_diag_is_not_part_of_the_model():
 
 ONE_DAY = S.DEFAULT_CONFIG.parent / "combined_paper_one_day.yml"
 REGIMES = S.DEFAULT_CONFIG.parent / "combined_paper_regimes.yml"
+JHYDROL = S.DEFAULT_CONFIG.parent / "combined_paper_jhydrol.yml"
 
 
 @pytest.mark.parametrize("path, n_train, kinds", [(S.DEFAULT_CONFIG, 413, S.TEST_KINDS), (ONE_DAY, 30, S.TEST_KINDS),
-                                                  (REGIMES, 205, S.ALL_KINDS)])
+                                                  (REGIMES, 205, S.TEST_KINDS + ("tuning",)),
+                                                  (JHYDROL, 413, tuple(k for k in S.ALL_KINDS if k != "ordering_bias"))])
 def test_the_paper_config_expands_and_every_model_config_is_valid(path, n_train, kinds):
     from neuralhydrology.utils.config import Config
     from neuralhydrology.utils.persistentutils import validate_persistent_config
@@ -310,3 +312,119 @@ def test_figures_redraw_from_the_saved_figure_data(tmp_path):
     assert any(p.name == "fig02_main_comparison_cdf.png" for p in out)
     assert not [n for n in ctx2.notes if n.startswith("figure ")], ctx2.notes
     assert "fig02_main_comparison_cdf" in (tmp_path / "figures" / "CAPTIONS.md").read_text()
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Journal of Hydrology revision (combined_paper_jhydrol.yml)
+# ----------------------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("name, ep, frac", [("fssts-h4320+ep3", 3, 100), ("fssts-d365+frac10", 0, 10),
+                                            ("fssts-d365+lrx3+ep5", 5, 100)])
+def test_epoch_and_sample_fraction_options(name, ep, frac):
+    spec = S.parse_model(name)
+    assert (spec.ep, spec.frac) == (ep, frac) and S.parse_model(spec.id) == spec
+    assert spec.base == S.parse_model(name.split("+")[0])
+    cfg = S.load_config(JHYDROL)
+    nh = S.nh_config(spec, 111, cfg, 413)
+    assert nh["epochs"] == (ep or 30)
+    lr = nh["learning_rate"]
+    assert sorted(lr) == sorted(set(lr)) and max(lr) < nh["epochs"] and lr[0] > min(lr.values())
+    assert nh.get("train_sample_fraction", 1.0) == pytest.approx(frac / 100)
+    with pytest.raises(ValueError):
+        S.parse_model("homog-d365x1+frac10")        # persistent models use every segment once
+    with pytest.raises(ValueError):
+        S.parse_model("fssts-d365+ep3+upd5")
+
+
+def test_short_schedules_keep_every_stage_of_the_learning_rate():
+    lr = {0: 1.0e-3, 12: 1.0e-4, 15: 7.0e-5}
+    assert S.lr_schedule(lr, 30, 30) == lr
+    assert S.lr_schedule(lr, 60, 30) == {0: 1.0e-3, 24: 1.0e-4, 30: 7.0e-5}        # as before (min_updates)
+    for e in (3, 5, 10):
+        out = S.lr_schedule(lr, e, 30)
+        assert list(out.values()) == [1.0e-3, 1.0e-4, 7.0e-5] and max(out) < e
+    assert S.lr_schedule(lr, 1, 30) == {0: 1.0e-3}
+
+
+def test_matched_updates_of_the_snow_diagnosis():
+    """+upd496 gives every variant of the 2 x 2 snow test at least the updates of the main homogeneous model."""
+    cfg = S.load_config(JHYDROL)
+    base = S.parse_model("homog-h4320x1")
+    target = S.epochs_of(base, cfg, 413) * S.updates_per_epoch(base, cfg, 413)
+    assert target <= 496_000
+    for name in ("homog-h4320x2+upd496", "par-h4320-8+upd496", "par-h8640-8+upd496"):
+        spec = S.parse_model(name)
+        total = S.epochs_of(spec, cfg, 413) * S.updates_per_epoch(spec, cfg, 413)
+        assert target <= total < target * 1.02, (name, total, target)
+        assert spec.depth_days() in (180.0, 360.0)
+    assert S.parse_model("homog-h4320x2").depth_days() == S.parse_model("par-h8640-8").depth_days() == 360.0
+
+
+def test_held_out_basins_are_shared_by_group_size():
+    shares = S.share_held_out({"a": 10, "b": 30, "c": 60, "d": 1}, 20)
+    assert sum(shares.values()) == 20 and shares["d"] == 0 and shares["c"] == 12 and shares["b"] == 6
+    assert S.planned_basin_counts(S.load_config(JHYDROL)) == (413, 103)
+
+
+def test_every_basin_drawn_with_a_group_for_basins_without_signatures(tmp_path):
+    cfg = S.load_config(REGIMES, smoke=True)
+    cfg["data"]["regimes"] = {"stratify_by": "memory_days", "held_out_total": 1, "incomplete_group": "unclassified",
+                              "groups": [{"name": "longer", "where": {"memory_days": ["p50", None]}, "basins": "all"},
+                                         {"name": "rest", "basins": "all"}]}
+    train, held = S.set_basins(cfg, tmp_path)
+    assert len(train) + len(held) == 4 and len(held) == 1
+    assert set(S.regimes_of(tmp_path).values()) <= {"longer", "rest", "unclassified"}
+
+
+def test_per_model_seeds_and_gauged_impulse():
+    cfg = S.load_config(JHYDROL)
+    plan = S.build_plan(cfg, names=["memory_horizon", "depth_and_carry"])
+    seeds = sorted(seed for (m, seed) in plan.trainings if m == "fssts-h8760")
+    assert seeds == list(cfg["seeds"][:3])
+    tags = {tag for (tag, m, seed) in plan.evals if m == "homog-h4320x1"}
+    assert {"impulse", "impulse_gauged"} <= tags
+    assert plan.evals[("impulse_gauged", "homog-h4320x1", 555)]["basins"] == "gauged"
+
+
+def test_synthetic_snow_and_probe_jobs():
+    cfg = S.load_config(JHYDROL)
+    plan = S.build_plan(cfg, names=["synthetic_snow", "swe_probe"])
+    kinds = [j["kind"] for j in plan.special]
+    assert kinds.count("synthetic_data") == 1 and "swe_probe" in kinds
+    runs = [j for j in plan.special if j["kind"] == "synthetic_run"]
+    t = cfg["tests"]["synthetic_snow"]
+    assert len(runs) == len(t["cold_offsets"]) * len(t["models"]) * t["seeds"]
+    assert all(j["after"] == "synthetic_snow_data" and j["test"] == "synthetic_snow" for j in runs)
+    probes = [j for j in plan.special if j["kind"] == "swe_probe"]
+    assert all((j["spec"].id, j["seed"]) in plan.trainings for j in probes)
+
+
+def test_synthetic_snow_basins_have_the_intended_snow_seasons():
+    import numpy as np
+    import pandas as pd
+    import cp_special as C
+    rng = np.random.default_rng(0)
+    dates = pd.date_range("1980-01-01", "1999-12-31", freq="D")
+    days = {}
+    for cold in (0, 8):
+        days[cold] = np.median([C.simulate_snow_basin(rng, dates, cold)[4]["snow_days_per_year"] for _ in range(6)])
+        f, q, attrs, stores, p = C.simulate_snow_basin(rng, dates, cold)
+        assert (stores["swe"][stores.index.month == 9] < 1e-6).mean() > 0.9        # no perennial snow
+        assert np.isfinite(q).all() and (q >= 0).all()
+    assert days[8] > 150 > days[0]
+
+
+def test_swe_probe_recovers_a_linear_store():
+    import numpy as np
+    import pandas as pd
+    import cp_special as C
+    rng = np.random.default_rng(0)
+    days = pd.date_range("2012-10-01", "2018-09-30", freq="D")
+    states, truths = [], []
+    for _ in range(3):
+        swe = np.maximum(0, 100 * np.sin(2 * np.pi * (days.day_of_year - 300) / 365.25)) + rng.normal(0, 2, len(days))
+        st = pd.DataFrame(np.column_stack([swe * 0.01 + rng.normal(0, .05, len(days)), rng.normal(size=len(days))]),
+                          index=days)
+        states.append(st)
+        truths.append(swe)
+    pooled, per = C.swe_ridge_r2(states, truths, pd.Timestamp("2015-09-30"))
+    assert pooled > 0.9 and all(r > 0.9 for r in per)

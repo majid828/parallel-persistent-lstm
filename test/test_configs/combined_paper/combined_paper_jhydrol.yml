@@ -1,0 +1,321 @@
+# ======================================================================================================================
+# JOURNAL OF HYDROLOGY REVISION of the combined paper: when does carrying the LSTM state help, and why does it fall
+# behind in snow basins?
+#
+#     Persistent-state training of LSTM rainfall-runoff models -- the homogeneous and the parallel strategy
+#
+# Same runner, inputs, model settings and statistics as combined_paper_regimes.yml; what is new (the review of
+# January 2027):
+#   - All hourly CAMELS-US basins (516): 103 held out, shared over the regimes in proportion to their size
+#     (held_out_total), the two pre-selected groups of the regime study dropped (their basins go to the rule-based
+#     regimes), and the basins without a regime signature kept as a group of their own.
+#   - Test period water years 2013-2018 (6 years instead of 2); training WY1991-2010 and validation WY2011-2012 as in
+#     the regime study. Every model of a resolution is scored on the days that all of them predict.
+#   - Validation every epoch on every training basin (time to accuracy; tuning chosen on it).
+#   - Learning-rate tuning of every hourly model (x1/3, x1, x3), chosen on the validation period: RUN IT FIRST
+#     (--tests tuning), then the chosen rates are written into the model names of the other tests.
+#   - snow_diagnosis: the 2 x 2 test of the two explanations of the snow deficit (gradient depth 180 or 360 days x 1
+#     or 8 basins per update), each at 30 epochs and at the same number of updates as the main homogeneous model.
+#   - short_schedules: FSSTS-LSTM for 3, 5 and 10 epochs and for 30 epochs on 10 % of its samples (fair cost).
+#   - FSSTS-LSTM with a 365-day hourly sequence (removes the 180-day cap; about 27.7 GB of GPU memory).
+#   - The impulse test also on the gauged basins, five seeds; synthetic snow basins with a known snowpack; probes of
+#     the cell state on real snow water equivalent (UA SWE, NSIDC-0719); the National Water Model as a reference.
+#
+#   cd <repository> && export PYTHONPATH=$PWD
+#   C=test/test_configs/combined_paper/combined_paper_jhydrol.yml
+#   python test/test_configs/combined_paper/combined_paper.py plan    --config $C --out-dir <out> --draw-basins
+#   python test/test_configs/combined_paper/combined_paper.py run     --config $C --out-dir <out> --gpus 0 1 --tests tuning
+#   python test/test_configs/combined_paper/combined_paper.py run     --config $C --out-dir <out> --gpus 0 1
+#   python test/test_configs/combined_paper/combined_paper.py results --config $C --out-dir <out>
+# ======================================================================================================================
+
+data:
+  data_dir: /mnt/disk1/CAMELS_US     # CAMELS-US: camels_attributes_v2.0/ and hourly/usgs-streamflow-nldas_hourly.nc
+  basin_file: null                   # null: every basin of the hourly NetCDF file that has all static attributes
+  basin_lists_from: null
+  # Every eligible basin goes to the FIRST group it meets (mutually exclusive, in this order); 'basins: all' takes
+  # every member, and held_out_total shares the held-out basins over the groups by size (largest remainder), spread
+  # over stratify_by within each group. Basins without a value of a rule attribute form incomplete_group.
+  regimes:
+    stratify_by: memory_days
+    held_out_total: 103              # 413 training and 103 held-out basins of the 516 (as combined_paper.yml)
+    incomplete_group: unclassified   # too little training-period discharge for memory_days
+    groups:
+      - name: multi_year             # >= 0.1 of a flow anomaly's correlation persists one year
+        where: {acf_365: [0.1, null]}
+        basins: all
+      - name: snow                   # >= 30 % of precipitation as snow
+        where: {frac_snow: [0.3, null]}
+        basins: all
+      - name: groundwater            # baseflow index >= 0.65 (and little snow: the snow groups come first)
+        where: {baseflow_index: [0.65, null]}
+        basins: all
+      - name: dry                    # PET >= P
+        where: {aridity: [1.0, null]}
+        basins: all
+      - name: flashy                 # NEGATIVE CONTROL: the shortest fifth of discharge memory, little snow
+        where: {memory_days: [null, p20], frac_snow: [null, 0.15]}
+        basins: all
+      - name: intermediate           # every other basin
+        basins: all
+
+periods:                       # water years: WY1991-2010 train, WY2011-2012 validation, WY2013-2018 test
+  train: [01/10/1990, 30/09/2010]
+  validation: [01/10/2010, 30/09/2012]
+  test: [01/10/2012, 30/09/2018]
+
+seeds: [111, 222, 333, 444, 555]     # main comparison and the new tests: all 5; secondary tests: the first 3
+
+model:
+  dataset: hourly_camels_us
+  forcings: [nldas_hourly]
+  dynamic_inputs: [convective_fraction, longwave_radiation, potential_energy, potential_evaporation, pressure,
+                   shortwave_radiation, specific_humidity, temperature, total_precipitation, wind_u, wind_v]
+  target_variables: [qobs_mm_per_hour]
+  static_attributes: [p_mean, pet_mean, p_seasonality, frac_snow, aridity, high_prec_freq, high_prec_dur,
+                      low_prec_freq, low_prec_dur, elev_mean, slope_mean, area_gages2, frac_forest, lai_max, lai_diff,
+                      gvf_max, gvf_diff, soil_depth_pelletier, soil_depth_statsgo, soil_porosity, soil_conductivity,
+                      max_water_content, sand_frac, silt_frac, clay_frac, carbonate_rocks_frac, geol_permeability]
+  hidden_size: 256
+  output_dropout: 0.4
+  initial_forget_bias: 3
+  head: regression
+  output_activation: linear
+  loss: MSE
+  optimizer: Adam
+  clip_gradient_norm: 1
+  nan_handling_method: masked  # no effect (not a NeuralHydrology method); kept as in the earlier runs
+  epochs: 30
+  learning_rate: {0: 1.0e-3, 12: 1.0e-4, 15: 7.0e-5}   # by epoch; scaled with the epochs when min_updates raises them
+  min_updates: 3000            # a persistent model with fewer optimizer updates in 30 epochs trains for more epochs
+  fssts_batch_size: 256        # samples per batch of FSSTS-LSTM and MTS-LSTM
+  persistent_gap_handling: carry
+  validate_every: 1            # every epoch, on every training basin: validation curves give the time to
+  validate_n_random_basins: all  #   reach a given accuracy (reviewer: 'validate on all training basins')
+  num_workers: 8
+  metrics: [NSE, KGE]
+
+resolutions:
+  daily: {freq: 1D, warmup: 365}
+  hourly: {freq: 1h, warmup: 8760}
+
+# Matched lengths: segment of every persistent model = FSSTS-LSTM input window (365 d, 4320 h), 1 segment per batch.
+# Identical inputs, attributes, size, loss, optimizer and schedule; only the training strategy differs.
+main_models:
+  daily: [fssts-d365, mts, homog-d365x1, par-d365-all]
+  hourly: [fssts-h4320, mts, homog-h4320x1, par-h4320-all]
+
+tests:
+  tuning:
+    priority: 0                # run first: the chosen learning rates go into the model names of every other test
+    answers: "Learning rate of every hourly model (and the daily ones), x1/3, x1, x3, chosen on the validation period"
+    seeds: 1
+    models:
+      daily:
+        - "fssts-d365{+lrd3,,+lrx3}"
+        - "homog-d365x1{+lrd3,,+lrx3}"
+        - "par-d365-all{+lrd3,,+lrx3}"
+      hourly:
+        - "fssts-h4320{+lrd3,,+lrx3}"
+        - "fssts-h8760{+lrd3,,+lrx3}"
+        - "homog-h4320x1{+lrd3,,+lrx3}"
+        - "homog-h4320x2{+lrd3,,+lrx3}"
+        - "par-h4320-all{+lrd3,,+lrx3}"
+        - "par-h4320-8{+lrd3,,+lrx3}"
+        - "par-h8640-8{+lrd3,,+lrx3}"
+    evaluate: []
+
+  main:
+    priority: 1
+    answers: "Both strategies against FSSTS-LSTM and MTS-LSTM, identical settings, 5 seeds"
+    models: main_models
+    evaluate: [gauged, ungauged]
+
+  snow_diagnosis:
+    priority: 1
+    answers: "Why the persistent models fall behind in snow basins: gradient depth (180 or 360 days) x basins per update
+      (1 or 8), at 30 epochs and at the updates of the main homogeneous model (40 x 30 per basin; +upd496)"
+    models:
+      hourly:
+        - homog-h4320x2            # 1 basin, gradient 360 days (two consecutive 180-day segments per update)
+        - homog-h4320x2+upd496     #   same number of updates as homog-h4320x1 (60 epochs)
+        - par-h4320-8              # 8 basins, gradient 180 days
+        - par-h4320-8+upd496       #   same updates (about 240 epochs)
+        - par-h8640-8              # 8 basins, gradient 360 days
+        - par-h8640-8+upd496       #   same updates (about 480 epochs)
+    evaluate: [gauged, ungauged]
+
+  short_schedules:
+    priority: 1
+    answers: "Would FSSTS-LSTM be as accurate with less training: 3, 5, 10 epochs, or 30 epochs on 10 % of its samples?"
+    models:
+      daily: ["fssts-d365{+ep3,+ep5,+ep10,+frac10}"]
+      hourly: ["fssts-h4320{+ep3,+ep5,+ep10,+frac10}"]
+    evaluate: [gauged, ungauged]
+
+  depth_and_carry:
+    priority: 1
+    answers: "State carried vs reset at several truncation lengths; how long a sequence FSSTS needs"
+    seeds: 3
+    model_seeds: {fssts-h8760: 3}
+    models:
+      daily:
+        - "par-d{30,90,365}-all"
+        - "par-d{30,90,365}-all+nocarry"
+        - "homog-d{30,365}x4"
+        - "homog-d{30,365}x4+nocarry"
+        - homog-d365x1+nocarry
+        - "fssts-d{90,730,1460}"
+      hourly:
+        - "par-h{24,288,4320}-all"
+        - "par-h{24,288,4320}-all+nocarry"
+        - homog-h4320x1+nocarry
+        - fssts-h720                               # 30 days
+        - fssts-h8760                              # 365 days: removes the 180-day cap of the main FSSTS-LSTM
+    evaluate: [gauged, ungauged]
+
+  state_age:
+    priority: 2
+    answers: "Staleness of reused states and its effect on stability and accuracy (supplement)"
+    seeds: 3
+    diagnostics: {probes_per_epoch: 20, n_basins: 8}
+    sampler_basins: [train, 413]
+    models:
+      daily:
+        - homog-d365x1+diag
+        - par-d365-all+diag
+        - par-d365-8+diag
+        - par-d365-8+burn1+diag
+      hourly:
+        - homog-h4320x1+diag
+        - par-h4320-all+diag
+    evaluate: [gauged, ungauged]
+
+  memory_horizon:
+    priority: 1
+    answers: "How much past information each model uses (evaluation only); the impulse test on held-out AND gauged
+      basins, five seeds"
+    model_seeds: {fssts-h8760: 3}
+    models: {daily: [par-d365-all, homog-d365x1, fssts-d365],
+             hourly: [par-h4320-all, homog-h4320x1, fssts-h4320, fssts-h8760]}
+    basins: ungauged
+    context: {daily: [30, 90, 365, 730, 1460], hourly: [168, 720, 4320, 8760]}
+    warmup: {daily: [0, 30, 90, 365, 1095], hourly: [0, 168, 720, 8760]}
+    impulse: {factor: 0.5, water_year: 2013}     # the first test year; its effect is followed through WY2018
+    impulse_basins: [ungauged, gauged]
+
+  train_deploy:
+    priority: 1
+    answers: "Each model run as trained and as operational models are run (continuously)"
+    models: {daily: [fssts-d365, homog-d365x1, par-d365-all], hourly: [fssts-h4320, homog-h4320x1, par-h4320-all]}
+    basins: ungauged
+    modes: [windowed, continuous_warm, continuous_cold]
+
+  cost:
+    priority: 1
+    answers: "Training time, GPU memory at the same batch size, time to accuracy, scaling with basins and resolution"
+    microbenchmark:
+      repeats: 20
+      epoch_basins: 413
+      cases:
+        - {name: "FSSTS daily, 365 d", strategy: fssts, resolution: daily, batch: 256, steps: 365}
+        - {name: "FSSTS daily, 365 d, batch 1", strategy: fssts, resolution: daily, batch: 1, steps: 365}
+        - {name: "FSSTS daily, 1460 d", strategy: fssts, resolution: daily, batch: 256, steps: 1460}
+        - {name: "FSSTS hourly, 4320 h", strategy: fssts, resolution: hourly, batch: 256, steps: 4320}
+        - {name: "FSSTS hourly, 4320 h, batch 1", strategy: fssts, resolution: hourly, batch: 1, steps: 4320}
+        - {name: "FSSTS hourly, 8760 h", strategy: fssts, resolution: hourly, batch: 256, steps: 8760}
+        - {name: "FSSTS 15-min, 1 year", strategy: fssts, resolution: 15min, batch: 256, steps: 35040}
+        - {name: "Homogeneous daily, 365 d x 1", strategy: homogeneous, resolution: daily, batch: 1, steps: 365}
+        - {name: "Homogeneous daily, 365 d x 4", strategy: homogeneous, resolution: daily, batch: 1, steps: 1460}
+        - {name: "Homogeneous hourly, 4320 h x 1", strategy: homogeneous, resolution: hourly, batch: 1, steps: 4320}
+        - {name: "Homogeneous 15-min, 1152 x 8", strategy: homogeneous, resolution: 15min, batch: 1, steps: 9216}
+        - {name: "Parallel daily, 365 d, 256 basins", strategy: parallel, resolution: daily, batch: 256, steps: 365}
+        - {name: "Parallel daily, 365 d, 413 basins", strategy: parallel, resolution: daily, batch: 413, steps: 365}
+        - {name: "Parallel hourly, 4320 h, 256 basins", strategy: parallel, resolution: hourly, batch: 256,
+           steps: 4320}
+        - {name: "Parallel hourly, 4320 h, 413 basins", strategy: parallel, resolution: hourly, batch: 413,
+           steps: 4320}
+        - {name: "Parallel 15-min, 1152 (12 d), 413 basins", strategy: parallel, resolution: 15min, batch: 413,
+           steps: 1152}
+    scaling:
+      basins: [10, 40, all]
+      models: [fssts-d365, homog-d365x1, par-d365-all]
+      updates: 200
+
+  where_it_helps:
+    priority: 1
+    answers: "Does the gain grow with catchment memory (dose-response over every gauged basin)?"
+    basins: gauged
+    attributes: [memory_days, acf_365, baseflow_index, frac_snow, aridity, p_seasonality, high_prec_freq,
+                 geol_permeability, area_gages2]
+    comparisons:
+      daily: [[par-d365-all, fssts-d365], [homog-d365x1, fssts-d365], [par-d365-all, par-d365-all+nocarry]]
+      hourly: [[par-h4320-all, fssts-h4320], [homog-h4320x1, fssts-h4320], [par-h4320-all, mts]]
+    signatures: [FHV, FLV, Peak-Timing, Peak-MAPE, Alpha-NSE, Beta-KGE]
+
+  swe_probe:
+    priority: 1
+    answers: "Does the cell state track real snow water equivalent? Ridge probe on basin-mean UA SWE (NSIDC-0719),
+      fitted on WY2013-2015, scored on WY2016-2018, every basin with frac_snow >= 0.3"
+    seeds: 3
+    swe_dir: /mnt/disk1/mhshah1/ua_swe_basins     # one <basin>.csv per basin (ua_swe_basins.py)
+    min_frac_snow: 0.3
+    fit_end: "2015-09-30"
+    models:
+      daily: [fssts-d365, homog-d365x1, par-d365-all]
+      hourly: [fssts-h4320, fssts-h8760, homog-h4320x1, homog-h4320x2+upd496, par-h4320-all, par-h4320-8+upd496,
+               par-h8640-8+upd496]
+
+  synthetic_memory:
+    priority: 2
+    answers: "KNOWN residence times beyond the 365-day window: who recovers them, does the state store them?"
+    residence_times: [30, 90, 365, 900, 1800]
+    basins_per_group: 16
+    models: [fssts-d365, par-d365-all, par-d365-all+nocarry, homog-d365x4]
+    seeds: 3
+    hidden_size: 32
+    epochs: 20
+    device: cpu
+
+  synthetic_snow:
+    priority: 1
+    answers: "KNOWN snowpack (degree-day model): with a 90-day window or segment (the daily analogue of the 180-day
+      hourly one), does gradient depth (90 or 180 days) or basins per update (1 or 8) decide whether the state stores
+      the snowpack? Winters 0, 4 and 8 C colder: snow seasons of about 0-150, 150-240 and 190-290 days"
+    cold_offsets: [0, 4, 8]
+    basins_per_group: 16
+    models: [fssts-d90, fssts-d365, homog-d90x1, homog-d90x2, homog-d90x1+nocarry, par-d90-8, par-d180-8]
+    seeds: 3
+    hidden_size: 32
+    epochs: 20
+    device: cpu
+
+  missing_forcing:
+    priority: 2
+    answers: "Robustness to gaps in the forcing (carry vs reset); runs test_configs/persistent_gap_experiment.py"
+    seeds: [1, 2, 3]
+
+statistics:
+  reference: {daily: par-d365-all, hourly: par-h4320-all}
+  regime_comparisons:
+    daily: [[par-d365-all, fssts-d365], [homog-d365x1, fssts-d365], [par-d365-all, homog-d365x1]]
+    hourly: [[par-h4320-all, fssts-h4320], [homog-h4320x1, fssts-h4320], [par-h4320-all, mts],
+             [homog-h4320x2+upd496, fssts-h4320], [par-h4320-8+upd496, fssts-h4320], [par-h8640-8+upd496, fssts-h4320],
+             [fssts-h8760, fssts-h4320]]
+  equivalence_margin: 0.02     # NSE: |median difference| < 0.02 counts as no practical difference (TOST)
+  seasonal: {basins: [gauged], melt: [4, 5, 6, 7]}     # melt season April-July, for every basin
+  n_bootstrap: 2000
+  confidence: 0.95
+  metrics: [NSE, KGE, Pearson-r, Alpha-NSE, Beta-KGE, FHV, FLV, Peak-Timing, Peak-MAPE]
+  nwm_dir: /mnt/disk1/mhshah1/nwm_v21_basins     # one <basin>.csv per basin (nwm_reference.py); empty: no NWM
+
+basin_groups: {}               # the regimes (above) are reported as groups
+
+figures:
+  formats: [png, pdf]
+  dpi: 400
+  width: 7.2
+  hydrograph_regimes: [snow, groundwater, flashy, dry]
+
+cost_model: {fixed_minutes: 4.0, per_million_samples: 0.4, per_thousand_updates: 0.08, per_million_update_steps: 0.19,
+             per_million_sample_steps: 0.003}

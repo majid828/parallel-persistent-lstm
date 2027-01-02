@@ -739,6 +739,13 @@ class BaseDataset(Dataset):
         if basins_without_samples:
             LOGGER.info(
                 f"These basins do not have a single valid sample in the {self.period} period: {basins_without_samples}")
+        fraction = float(getattr(self.cfg, "train_sample_fraction", 1.0))
+        if fraction < 1.0 and self.is_train and not self._return_basin_idx and lookup:
+            # a fixed random subset of the training samples (same subset in every epoch), reproducible from the seed
+            rng = np.random.default_rng(int(self.cfg.seed or 0))
+            keep = np.sort(rng.choice(len(lookup), size=max(1, int(round(fraction * len(lookup)))), replace=False))
+            LOGGER.info(f"train_sample_fraction {fraction}: {len(keep)} of {len(lookup)} training samples kept.")
+            lookup = [lookup[i] for i in keep]
         self.lookup_table = {i: elem for i, elem in enumerate(lookup)}
         self.num_samples = len(self.lookup_table)
 
