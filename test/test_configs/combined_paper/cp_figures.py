@@ -1776,6 +1776,12 @@ def _regime_gains(ctx, st, test, name):
     fig, axes = figure(PAGE, (0.19 * len(order) + 0.55) * len(rows) + 0.2, len(rows), 1, sharex=True)
     lt = letters(len(rows))
     pairs_all = []
+    # With few basins per regime (held-out) a few intervals are many times wider than the medians; they would squash
+    # every other mark. Cut the axis at a limit that holds every median and mark the cut intervals with arrowheads.
+    meds = np.abs(st["median_diff"].to_numpy(float))
+    lim = max(0.25, np.ceil(1.3 * np.nanmax(meds) * 20) / 20) if np.isfinite(meds).any() else None
+    ci_max = np.nanmax(np.abs(st[["ci_low", "ci_high"]].to_numpy(float))) if lim else 0.0
+    clip = lim is not None and ci_max > lim
     for ax, r in zip(axes[:, 0], rows):
         sub = st[st["resolution"] == r]
         pairs = list(dict.fromkeys(zip(sub["model"], sub["against"])))
@@ -1788,7 +1794,14 @@ def _regime_gains(ctx, st, test, name):
             g = sub[(sub["model"] == a) & (sub["against"] == b)].set_index("regime").reindex(order)
             y = np.arange(len(order)) + off[k]
             sig = (g["p_holm"] < 0.05).to_numpy()
-            ax.hlines(y, g["ci_low"], g["ci_high"], color=color, lw=0.9, zorder=2)
+            lo, hi = g["ci_low"].to_numpy(float), g["ci_high"].to_numpy(float)
+            if clip:
+                for yy, v, edge, mk in [(yy, v, -lim, "<") for yy, v in zip(y, lo)] + \
+                                       [(yy, v, lim, ">") for yy, v in zip(y, hi)]:
+                    if np.isfinite(v) and abs(v) > lim and np.sign(v) == np.sign(edge):
+                        ax.plot([edge], [yy], marker=mk, ms=3.5, color=color, zorder=3, clip_on=False)
+                lo, hi = np.clip(lo, -lim, lim), np.clip(hi, -lim, lim)
+            ax.hlines(y, lo, hi, color=color, lw=0.9, zorder=2)
             ax.scatter(g["median_diff"], y, marker=marker, s=22, zorder=3, edgecolor=color, lw=0.8,
                        facecolor=[color if q else lighten(color) for q in sig])
             pairs_all.append((a, b))
@@ -1799,6 +1812,8 @@ def _regime_gains(ctx, st, test, name):
         ax.tick_params(axis="y", length=0)
         grid(ax, "x")
         panel(ax, next(lt), RES_LABEL[r])
+    if clip:
+        axes[-1, 0].set_xlim(-lim, lim)
     axes[-1, 0].set_xlabel("ΔNSE (median over basins, 95 % bootstrap interval)")
     from matplotlib.lines import Line2D
     labels = dict.fromkeys((pair_label(a, b), style_of(b)["marker"], style_of(a)["color"]) for a, b in pairs_all)
@@ -1810,7 +1825,8 @@ def _regime_gains(ctx, st, test, name):
     cap = (f"Paired NSE difference within each regime ({TEST_LABEL[test]}; number of basins in parentheses): colour = "
            "the first model of the pair, marker = the model it is compared with. Full markers: Holm-corrected "
            "Wilcoxon p < 0.05 (over the regimes and pairs of a panel); grey band: the equivalence margin of the TOST "
-           "test (results in RESULTS.md).")
+           "test (results in RESULTS.md)."
+           + (f" Intervals that reach beyond ±{lim:g} are cut at the axis and end in an arrowhead." if clip else ""))
     return save(fig, ctx, name, cap)
 
 
