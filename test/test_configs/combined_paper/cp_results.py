@@ -33,7 +33,8 @@ import cp_setup as S
 
 HIGHER_BETTER = {"NSE", "KGE", "Pearson-r"}
 DISTANCE = {"NSE": lambda v: -v, "KGE": lambda v: -v, "Pearson-r": lambda v: -v, "Alpha-NSE": lambda v: np.abs(v - 1),
-            "Beta-KGE": lambda v: np.abs(v - 1), "FHV": np.abs, "FLV": np.abs, "Peak-Timing": np.abs}
+            "Beta-KGE": lambda v: np.abs(v - 1), "FHV": np.abs, "FLV": np.abs, "Peak-Timing": np.abs,
+            "Peak-MAPE": np.abs}
 LOG_EPOCH = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+: Epoch (\d+) average validation loss: [-\d.e]+"
                        r"(?: -- Median validation metrics: (.*))?$")
 TARGET = "qobs_mm_per_hour"

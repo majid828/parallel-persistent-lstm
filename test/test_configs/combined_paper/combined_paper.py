@@ -239,7 +239,10 @@ def build_jobs(plan: S.Plan, cfg: dict, out_dir: Path, n_train: int, config_path
     import cp_special
     for job in plan.special:
         if not cp_special.special_done(job, cfg, out_dir):
-            jobs.append(dict(job, cost=5.0))
+            extra = {}
+            if job["kind"] == "swe_probe":           # a probe of a trained model waits for its training run
+                extra["after"] = f"train__{experiment_name(job['spec'], job['seed'])}"
+            jobs.append(dict(job, cost=5.0, **extra))
     return jobs
 
 
@@ -505,6 +508,8 @@ def derived_updates(trained: Path, details: dict, cfg: dict, out_dir: Path, targ
         up.update({"validate_n_random_basins": len(S.read_basins(train_file)) + 1})
     elif kind not in ("ungauged", "impulse", "trainperiod"):
         raise ValueError(f"unknown evaluation kind {kind}")
+    if kind == "impulse" and details.get("basins", "ungauged") == "gauged":
+        up["test_basin_file"] = str(train_file)          # the impulse test on the training basins
     return up
 
 

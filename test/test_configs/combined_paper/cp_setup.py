@@ -22,9 +22,12 @@ RES_LETTER = {"d": "daily", "h": "hourly"}
 STEPS_PER_DAY = {"daily": 1, "hourly": 24}
 TEST_KINDS = ("main", "depth_and_carry", "state_age", "memory_horizon", "train_deploy", "cost", "where_it_helps",
               "ordering_bias", "synthetic_memory", "missing_forcing")
-OPTIONAL_KINDS = ("tuning",)            # tests a configuration file may add (combined_paper_regimes.yml)
+# tests a configuration file may add: tuning (combined_paper_regimes.yml); snow_diagnosis, short_schedules,
+# synthetic_snow and swe_probe (combined_paper_jhydrol.yml)
+OPTIONAL_KINDS = ("tuning", "snow_diagnosis", "short_schedules", "synthetic_snow", "swe_probe")
 ALL_KINDS = TEST_KINDS + OPTIONAL_KINDS
-TRAINED_TESTS = ("main", "depth_and_carry", "state_age", "memory_horizon", "train_deploy", "ordering_bias", "tuning")
+TRAINED_TESTS = ("main", "depth_and_carry", "state_age", "memory_horizon", "train_deploy", "ordering_bias", "tuning",
+                 "snow_diagnosis", "short_schedules")
 
 # The tiny version (--smoke-test) for the repository's 4-basin test data: it checks that every code path works, its
 # numbers mean nothing.
@@ -92,6 +95,10 @@ def apply_smoke(cfg: dict) -> dict:
     t["cost"]["microbenchmark"]["repeats"] = 2
     t["synthetic_memory"].update(s["synthetic"])
     t["synthetic_memory"]["device"] = "cpu"
+    if "synthetic_snow" in t:
+        t["synthetic_snow"].update({k: v for k, v in s["synthetic"].items() if k != "residence_times"})
+        t["synthetic_snow"].update({"cold_offsets": [0, 8], "device": "cpu"})
+    t.pop("swe_probe", None)                     # needs snow water equivalent data, which the test data lack
     cfg["statistics"]["n_bootstrap"] = 200
     cfg["_cap"] = s["cap"]
     return cfg
@@ -125,6 +132,8 @@ class Spec:
     lr_x: int = 1                 # +lrxK: the learning-rate schedule x K
     lr_d: int = 1                 # +lrdK: the learning-rate schedule / K
     upd: int = 0                  # +updK: at least K thousand optimizer updates (persistent; overrides min_updates)
+    ep: int = 0                   # +epK: exactly K epochs, the learning-rate schedule scaled to them
+    frac: int = 100               # +fracP: P % of the training samples, drawn once per seed (FSSTS-LSTM and MTS-LSTM)
     diag: bool = field(default=False, compare=False)
 
     @property
@@ -149,6 +158,10 @@ class Spec:
             name += f"+lrd{self.lr_d}"
         if self.upd:
             name += f"+upd{self.upd}"
+        if self.ep:
+            name += f"+ep{self.ep}"
+        if self.frac < 100:
+            name += f"+frac{self.frac}"
         return name
 
     @property
@@ -157,8 +170,8 @@ class Spec:
 
     @property
     def base(self) -> "Spec":
-        """The same model at the default learning rate and update budget (the tuning variants' common base)."""
-        return replace(self, lr_x=1, lr_d=1, upd=0, diag=False)
+        """The same model at the default learning rate and training budget (the tuning variants' common base)."""
+        return replace(self, lr_x=1, lr_d=1, upd=0, ep=0, frac=100, diag=False)
 
     @property
     def safe(self) -> str:
@@ -205,9 +218,9 @@ def parse_model(name: str) -> Spec:
     m = _NAME.match(name.strip())
     if not m:
         raise ValueError(f"Model name '{name}' is not of the form fssts-d365, mts, homog-d365x8 or par-d12-all "
-                         f"(+nocarry, +burnN, +lrxK, +lrdK, +updK, +diag).")
+                         f"(+nocarry, +burnN, +lrxK, +lrdK, +updK, +epK, +fracP, +diag).")
     opts = [o for o in m.group("opts").split("+") if o]
-    nocarry, burn, diag, lrx, lrd, upd = False, 0, False, 1, 1, 0
+    nocarry, burn, diag, lrx, lrd, upd, ep, frac = False, 0, False, 1, 1, 0, 0, 100
     for o in opts:
         if o == "nocarry":
             nocarry = True
@@ -224,12 +237,22 @@ def parse_model(name: str) -> Spec:
             upd = int(o[3:])
             if upd < 1:
                 raise ValueError(f"'{name}': +updK needs K >= 1 (thousand updates).")
+        elif re.fullmatch(r"ep\d+", o):
+            ep = int(o[2:])
+            if ep < 1:
+                raise ValueError(f"'{name}': +epK needs K >= 1 (epochs).")
+        elif re.fullmatch(r"frac\d+", o):
+            frac = int(o[4:])
+            if not 1 <= frac <= 99:
+                raise ValueError(f"'{name}': +fracP needs 1 <= P <= 99 (per cent of the training samples).")
         else:
             raise ValueError(f"Unknown option '+{o}' in model name '{name}'.")
     if lrx > 1 and lrd > 1:
         raise ValueError(f"'{name}': +lrx and +lrd exclude each other.")
+    if ep and upd:
+        raise ValueError(f"'{name}': +epK and +updK exclude each other (both set the number of epochs).")
     if m.group("mts"):
-        if nocarry or burn or lrx > 1 or lrd > 1 or upd:
+        if nocarry or burn or lrx > 1 or lrd > 1 or upd or ep or frac < 100:
             raise ValueError(f"'{name}': MTS-LSTM takes no options (it keeps the settings of Gauch et al.).")
         return Spec("mts", "both", diag=False)
     strategy = {"fssts": "fssts", "homog": "homogeneous", "par": "parallel"}[m.group("strategy")]
@@ -242,7 +265,10 @@ def parse_model(name: str) -> Spec:
     if strategy == "parallel" and (batch or not n):
         raise ValueError(f"'{name}': a parallel model is par-<d|h><segment>-<basins per batch|all>.")
     if strategy == "fssts" and (batch or n or nocarry or burn or diag or upd):
-        raise ValueError(f"'{name}': an FSSTS model is fssts-<d|h><window>, with +lrxK or +lrdK as its only options.")
+        raise ValueError(f"'{name}': an FSSTS model is fssts-<d|h><window>, with +lrxK, +lrdK, +epK and +fracP as its "
+                         f"only options.")
+    if frac < 100 and strategy != "fssts":
+        raise ValueError(f"'{name}': +fracP applies to FSSTS-LSTM only (persistent models use every segment once).")
     if strategy == "fssts" and res == "hourly" and length % 24:
         raise ValueError(f"'{name}': the hourly FSSTS window must be a whole number of days (multiple of 24).")
     if burn and strategy != "parallel":
@@ -250,7 +276,7 @@ def parse_model(name: str) -> Spec:
     if burn and nocarry:
         raise ValueError(f"'{name}': burn-in and +nocarry exclude each other.")
     return Spec(strategy, res, length, batch, None if n in (None, "all") else int(n), nocarry=nocarry, burn_in=burn,
-                lr_x=lrx, lr_d=lrd, upd=upd, diag=diag)
+                lr_x=lrx, lr_d=lrd, upd=upd, ep=ep, frac=frac, diag=diag)
 
 
 def model_names(entry, resolution: Optional[str] = None) -> List[str]:
@@ -289,10 +315,19 @@ def ceil_to(value: int, step: int) -> int:
 
 
 def lr_schedule(lr: dict, epochs: int, base_epochs: int, factor: float = 1.0) -> dict:
+    """The learning-rate schedule (epoch -> rate) scaled from base_epochs to epochs. Change points stay distinct and
+    in order (a short schedule would otherwise merge two of them and lose a stage) and inside the run."""
     lr = {int(k): float(v) * factor for k, v in lr.items()}
     if epochs == base_epochs:
         return lr
-    return {max(0, round(k * epochs / base_epochs)) if k else 0: v for k, v in sorted(lr.items())}
+    out, last = {}, -1
+    for k, v in sorted(lr.items()):
+        e = 0 if k == 0 else max(last + 1, round(k * epochs / base_epochs))
+        if e >= epochs:                     # the run ends before this stage would start
+            break
+        out[e] = v
+        last = e
+    return out
 
 
 def train_steps(cfg: dict, resolution: str) -> int:
@@ -315,11 +350,15 @@ def updates_per_epoch(spec: Spec, cfg: dict, n_train: int) -> int:
 
 def epochs_of(spec: Spec, cfg: dict, n_train: int) -> int:
     m = cfg["model"]
+    if spec.ep:
+        return int(spec.ep)
     epochs = int(m["epochs"])
     least = spec.upd * 1000 if spec.upd else int(m.get("min_updates") or 0)
     if spec.persistent and least > 0:
         per = max(1, updates_per_epoch(spec, cfg, n_train))
         epochs = max(epochs, math.ceil(least / per))
+    if cfg.get("_smoke"):                     # the 4-basin test data: every code path, not the update budget
+        epochs = min(epochs, 3)
     return epochs
 
 
@@ -346,7 +385,10 @@ def nh_config(spec: Spec, seed: int, cfg: dict, n_train: int, diag: Optional[dic
         # about the same number of validations whatever the epochs (min_updates can raise them)
         "save_weights_every": epochs,
         "validate_every": min(epochs, max(1, round(int(m["validate_every"]) * epochs / int(m["epochs"])))),
-        "validate_n_random_basins": int(m["validate_n_random_basins"]), "num_workers": int(m["num_workers"]),
+        # 'all': every training basin (more than n_train: NeuralHydrology then takes them all)
+        "validate_n_random_basins": (n_train + 1 if str(m["validate_n_random_basins"]).lower() == "all"
+                                     else int(m["validate_n_random_basins"])),
+        "num_workers": int(m["num_workers"]),
         "seed": int(seed),
     }
     bs = int(m["fssts_batch_size"])
@@ -355,6 +397,8 @@ def nh_config(spec: Spec, seed: int, cfg: dict, n_train: int, diag: Optional[dic
         out.update({"model": "cudalstm", "use_frequencies": [f], "seq_length": {f: e.length}, "batch_size": bs})
         out.update({"predict_last_n": {f: 1}} if e.resolution == "daily" else
                    {"predict_last_n": {f: 24}, "seq_stride": 24})
+        if spec.frac < 100:
+            out["train_sample_fraction"] = spec.frac / 100
         return out
     if spec.strategy == "mts":
         mts_seq = {"1D": 365, "1h": 336} if not cfg.get("_cap") else {"1D": 10, "1h": 48}
@@ -569,10 +613,35 @@ def regime_settings(cfg: dict) -> dict:
     names = [g["name"] for g in groups]
     if len(set(names)) != len(names):
         raise SystemExit("data.regimes: every group needs its own name.")
+    total = r.get("held_out_total")
     for g in groups:
+        if str(g["basins"]).lower() == "all":
+            if "ungauged" in g and total is not None:
+                raise SystemExit(f"data.regimes: group {g['name']!r}: 'ungauged' and held_out_total exclude each "
+                                 f"other (held_out_total shares the held-out basins over the groups by size).")
+            continue
+        if total is not None:
+            raise SystemExit("data.regimes: held_out_total needs 'basins: all' in every group.")
         if int(g.get("ungauged", 0)) >= int(g["basins"]) or int(g.get("ungauged", 0)) < 0:
             raise SystemExit(f"data.regimes: group {g['name']!r} needs 0 <= ungauged < basins.")
-    return {"stratify_by": r.get("stratify_by"), "groups": groups}
+    return {"stratify_by": r.get("stratify_by"), "groups": groups,
+            "held_out_total": None if total is None else int(total),
+            "incomplete_group": r.get("incomplete_group")}
+
+
+def share_held_out(sizes: Dict[str, int], total: int) -> Dict[str, int]:
+    """Held-out basins per group, proportional to the group sizes (largest remainder), at most size - 1 each."""
+    n = sum(sizes.values())
+    if n == 0 or total <= 0:
+        return {g: 0 for g in sizes}
+    quota = {g: total * k / n for g, k in sizes.items()}
+    out = {g: min(int(q), max(0, sizes[g] - 1)) for g, q in quota.items()}
+    for g in sorted(sizes, key=lambda g: (-(quota[g] - int(quota[g])), g)):
+        if sum(out.values()) >= total:
+            break
+        if out[g] < sizes[g] - 1:
+            out[g] += 1
+    return out
 
 
 def draw_regime_basins(cfg: dict, eligible: List[str], out_dir: Path):
@@ -593,13 +662,26 @@ def draw_regime_basins(cfg: dict, eligible: List[str], out_dir: Path):
     ok = table[needed].notna().all(axis=1) if needed else pd.Series(True, index=table.index)
     pool = [b for b in eligible if ok.get(b, False)]
     dropped = [b for b in eligible if b not in set(pool)]
+    incomplete = rs.get("incomplete_group")
+    if incomplete and dropped:
+        # basins without a value for a rule attribute (memory_days: too little training-period discharge) are kept
+        # as a group of their own instead of being left out; they are drawn in a random order
+        if incomplete in {g["name"] for g in rs["groups"]}:
+            raise SystemExit(f"data.regimes: incomplete_group {incomplete!r} must not be one of the groups.")
+        rs = dict(rs, groups=list(rs["groups"]) + [{"name": incomplete, "members": list(dropped), "basins": "all"}])
     bounds = {}
     for g in rs["groups"]:
         bounds[g["name"]] = {a: (_threshold(lo, table.loc[pool, a].to_numpy(float)),
                                  _threshold(hi, table.loc[pool, a].to_numpy(float)))
                              for a, (lo, hi) in (g.get("where") or {}).items()}
     group_of = {}
+    if incomplete:
+        group_of.update({b: incomplete for b in dropped})
+        pool = pool + dropped
+        dropped = []
     for b in pool:
+        if b in group_of:
+            continue
         for g in rs["groups"]:
             members = g.get("members")
             if members is not None and b not in {str(x).zfill(8) for x in members}:
@@ -611,10 +693,14 @@ def draw_regime_basins(cfg: dict, eligible: List[str], out_dir: Path):
     rng = random.Random(HOLDOUT_SEED)
     key_name = rs["stratify_by"]
     train, held, lines, role = [], [], [], {}
+    sizes = {g["name"]: sum(1 for n in group_of.values() if n == g["name"]) for g in rs["groups"]}
+    shared = share_held_out(sizes, rs["held_out_total"]) if rs.get("held_out_total") is not None else {}
     for g in rs["groups"]:
         members = sorted(b for b, n in group_of.items() if n == g["name"])
-        key = {b: (float(table.at[b, key_name]) if key_name else 0.0) for b in members}
-        want, n_held = int(g["basins"]), int(g.get("ungauged", 0))
+        key = {b: (float(table.at[b, key_name]) if key_name and pd.notna(table.at[b, key_name]) else
+                   rng.random()) for b in members}
+        want = len(members) if str(g["basins"]).lower() == "all" else int(g["basins"])
+        n_held = shared.get(g["name"], int(g.get("ungauged", 0)))
         chosen = _spread(members, key, want, rng)
         chosen = sorted(chosen, key=lambda b: (key[b], b))
         k = len(chosen)
@@ -668,7 +754,10 @@ def planned_basin_counts(cfg: dict) -> Tuple[int, int]:
     """(training, held-out) basins a config asks for, before they are drawn (516 basins in the hourly data)."""
     d = cfg["data"]
     if d.get("regimes"):
-        groups = regime_settings(cfg)["groups"]
+        rs = regime_settings(cfg)
+        groups = rs["groups"]
+        if rs.get("held_out_total") is not None:          # every basin of every group: all 516 hourly basins
+            return 516 - rs["held_out_total"], rs["held_out_total"]
         held = sum(int(g.get("ungauged", 0)) for g in groups)
         return sum(int(g["basins"]) for g in groups) - held, held
     held = int(d.get("n_ungauged_basins", 0))
@@ -844,7 +933,7 @@ def eval_tags(cfg: dict, name: str, spec: Spec, res: str) -> List[Tuple[str, dic
     """(tag, details) of the evaluations a test asks for one trained model (besides the gauged test)."""
     t = cfg["tests"][name]
     tags = []
-    if name in ("main", "depth_and_carry", "state_age"):
+    if name in ("main", "depth_and_carry", "state_age", "snow_diagnosis", "short_schedules"):
         if "ungauged" in t.get("evaluate", []):
             tags.append(("ungauged", {"kind": "ungauged", "resolution": res}))
     elif name == "tuning":
@@ -861,7 +950,10 @@ def eval_tags(cfg: dict, name: str, spec: Spec, res: str) -> List[Tuple[str, dic
                 tags.append((f"warmup{w}", {"kind": "warmup", "steps": int(w), "resolution": res,
                                             "segment": warmup_segment(int(w), res, cfg)}))
         if spec.strategy != "mts":
-            tags.append(("impulse", {"kind": "impulse", "resolution": res, **t["impulse"]}))
+            # impulse_basins: the held-out basins (default) and, if listed, the training basins (gauged)
+            for where in t.get("impulse_basins", ["ungauged"]):
+                tag = "impulse" if where == "ungauged" else f"impulse_{where}"
+                tags.append((tag, {"kind": "impulse", "resolution": res, "basins": where, **t["impulse"]}))
     elif name == "train_deploy":
         tags.append(("ungauged", {"kind": "ungauged", "resolution": res}))
         window = windowed_steps(cfg, res)
@@ -928,8 +1020,9 @@ def build_plan(cfg: dict, priority: Optional[int] = None, names: Optional[List[s
         t = cfg["tests"][name]
         if name in TRAINED_TESTS:
             seeds = seeds_of(cfg, t)
+            per_model = {parse_model(k).id: int(v) for k, v in (t.get("model_seeds") or {}).items()}
             for spec in test_models(cfg, name, resolutions):
-                for seed in seeds:
+                for seed in (seeds[:per_model[spec.id]] if spec.id in per_model else seeds):
                     add_training(spec, seed, name, t.get("diagnostics"))
                     for res in spec.resolutions():
                         if res not in resolutions:
@@ -973,6 +1066,27 @@ def build_plan(cfg: dict, priority: Optional[int] = None, names: Optional[List[s
                         special.append({"kind": "synthetic_run", "name": f"synthetic__tau{tau}__{spec.safe}__seed{seed}",
                                         "gpu": t.get("device", "cpu") == "gpu", "spec": spec, "tau": int(tau),
                                         "seed": int(seed), "after": "synthetic_data"})
+        elif name == "synthetic_snow":
+            special.append({"kind": "synthetic_data", "name": "synthetic_snow_data", "gpu": False,
+                            "test": "synthetic_snow"})
+            for c in t["cold_offsets"]:
+                for model in t["models"]:
+                    spec = parse_model(model)
+                    for seed in seeds_of(cfg, t):
+                        special.append({"kind": "synthetic_run", "test": "synthetic_snow", "group": f"cold{c}",
+                                        "name": f"synthetic_snow__cold{c}__{spec.safe}__seed{seed}",
+                                        "gpu": t.get("device", "cpu") == "gpu", "spec": spec, "seed": int(seed),
+                                        "after": "synthetic_snow_data"})
+        elif name == "swe_probe":
+            # linear probes of the trained models' cell states on basin-mean snow water equivalent (UA SWE); each
+            # waits for its training run (combined_paper.build_jobs)
+            for res in resolutions:
+                for model in (t["models"].get(res) or []):
+                    spec = parse_model(model)
+                    for seed in seeds_of(cfg, t):
+                        special.append({"kind": "swe_probe", "name": f"swe_probe__{spec.safe}__seed{seed}",
+                                        "gpu": True, "spec": spec, "seed": int(seed), "resolution": res})
+                        add_training(spec, seed, name)
         elif name == "missing_forcing":
             if not cfg.get("_smoke"):
                 special.append({"kind": "missing_forcing", "name": "missing_forcing", "gpu": False,

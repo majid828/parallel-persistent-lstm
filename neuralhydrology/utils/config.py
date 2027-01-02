@@ -960,6 +960,15 @@ class Config(object):
         return self._cfg.get("non_overlapping_sequences", False)
 
     @property
+    def train_sample_fraction(self) -> float:
+        """Share of the valid training samples to keep (drawn once, reproducibly from the seed); 1.0 keeps all. Only
+        the training period of non-persistent models is thinned; validation and test always use every sample."""
+        value = float(self._cfg.get("train_sample_fraction", 1.0))
+        if not 0.0 < value <= 1.0:
+            raise ValueError("train_sample_fraction must be in (0, 1].")
+        return value
+
+    @property
     def seq_stride(self) -> int:
         """Step size between sequences. Default 1 reproduces original NH behavior."""
         return self._cfg.get("seq_stride", 1)

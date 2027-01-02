@@ -135,7 +135,39 @@ def _gather_hydrographs(ctx, res: dict) -> dict:
                 o, s = ens[row["basin"]][0], ens[row["basin"]][1]
                 series[model] = pd.DataFrame({"obs": o, "sim": s}).astype("float32")
         out[r] = {"basin": row["basin"], "reference": ref[r], "nse": float(row["NSE"]), "series": series}
+    # one gauged basin per regime (figures.hydrograph_regimes): the basin whose reference NSE is that regime's median
+    want = (ctx.cfg.get("figures") or {}).get("hydrograph_regimes") or []
+    regimes = ctx.regimes or {}
+    r = "hourly"
+    sub = pb[(pb["tag"] == "gauged") & (pb["resolution"] == r)]
+    if want and not sub.empty and ref.get(r) in set(sub["model"]):
+        rs = sub[sub["model"] == ref[r]].dropna(subset=["NSE"]).copy()
+        rs["regime"] = rs["basin"].map(regimes)
+        files = {m: ctx.result_files("gauged", S.parse_model(m)) for m in sub["model"].unique()}
+        ens = {m: R.ensemble(ctx, f, r) for m, f in files.items()}
+        for regime in want:
+            g = rs[rs["regime"] == regime]
+            if g.empty:
+                continue
+            row = g.iloc[(g["NSE"] - g["NSE"].median()).abs().argsort().iloc[0]]
+            series = {}
+            for model, e in ens.items():
+                if row["basin"] in e:
+                    o, sim = e[row["basin"]][0], e[row["basin"]][1]
+                    series[model] = pd.DataFrame({"obs": o, "sim": sim}).astype("float32")
+            nwm = nwm_series(ctx, row["basin"])
+            out[f"regime_{regime}"] = {"basin": row["basin"], "regime": regime, "reference": ref[r],
+                                       "nse": float(row["NSE"]), "series": series, "nwm": nwm}
     return out
+
+
+def nwm_series(ctx, basin: str):
+    """Hourly National Water Model flow of one basin (statistics.nwm_dir, written by nwm_reference.py), or None."""
+    d = (ctx.cfg.get("statistics") or {}).get("nwm_dir")
+    f = Path(d).expanduser() / f"{basin}.csv" if d else None
+    if f is None or not f.is_file():
+        return None
+    return pd.read_csv(f, index_col=0, parse_dates=True).iloc[:, 0].astype("float32")
 
 
 # ======================================================================================================================
@@ -1780,7 +1812,8 @@ def _regime_gains(ctx, st, test, name):
     # every other mark. Cut the axis at a limit that holds every median and mark the cut intervals with arrowheads.
     meds = np.abs(st["median_diff"].to_numpy(float))
     lim = max(0.25, np.ceil(1.3 * np.nanmax(meds) * 20) / 20) if np.isfinite(meds).any() else None
-    ci_max = np.nanmax(np.abs(st[["ci_low", "ci_high"]].to_numpy(float))) if lim else 0.0
+    ci = np.abs(st[["ci_low", "ci_high"]].to_numpy(float))
+    ci_max = float(np.nanmax(ci)) if lim and np.isfinite(ci).any() else 0.0
     clip = lim is not None and ci_max > lim
     for ax, r in zip(axes[:, 0], rows):
         sub = st[st["resolution"] == r]
@@ -2043,11 +2076,59 @@ def fig_seeds(ctx, res):
     return save(fig, ctx, "figS1_seed_spread", cap)
 
 
+def fig_regime_hydrographs(ctx, res):
+    """Observed and simulated hourly flow (daily means, for legibility) in one gauged basin of each regime of
+    figures.hydrograph_regimes, over the test water year with the highest observed flow."""
+    import matplotlib.dates as mdates
+    from matplotlib.lines import Line2D
+    items = [v for k, v in sorted((ctx.hydrographs or {}).items()) if k.startswith("regime_") and v.get("series")]
+    order = (ctx.cfg.get("figures") or {}).get("hydrograph_regimes") or []
+    items.sort(key=lambda v: order.index(v["regime"]) if v["regime"] in order else 99)
+    if not items:
+        return []
+    fig, axes = figure(PAGE, 1.55 * len(items) + 0.3, len(items), 1)
+    lt = letters(len(items))
+    models = model_order(items[0]["series"])
+    for ax, info in zip(axes[:, 0], items):
+        o = next(iter(info["series"].values()))["obs"]
+        od = o.resample("D").mean()
+        wy = od.groupby(od.index.year + (od.index.month >= 10)).max().idxmax()
+        sel = lambda x: x[(x.index >= f"{wy - 1}-10-01") & (x.index < f"{wy}-10-01")]
+        for model in models:
+            if model in info["series"]:
+                sd = sel(info["series"][model]["sim"].resample("D").mean())
+                kw = line_kw(model)
+                ax.plot(sd.index, sd.values, color=kw["color"], ls=kw["ls"], lw=0.8, zorder=3)
+        if info.get("nwm") is not None:
+            nd = sel(info["nwm"].resample("D").mean())
+            ax.plot(nd.index, nd.values, color="0.55", ls=(0, (1, 1)), lw=0.9, zorder=2)
+        ax.plot(sel(od).index, sel(od).values, color=INK, lw=1.0, zorder=4)
+        loc = mdates.AutoDateLocator(minticks=5, maxticks=12)
+        ax.xaxis.set_major_locator(loc)
+        ax.xaxis.set_major_formatter(mdates.ConciseDateFormatter(loc))
+        ax.set_ylabel("mm d$^{-1}$")
+        ax.set_ylim(bottom=0)
+        ax.margins(x=0)
+        grid(ax)
+        panel(ax, next(lt), f"{regime_label(info['regime'])} basin {info['basin']} "
+                            f"(NSE of {short(info['reference'])}: {info['nse']:.2f}), water year {wy}")
+    hs = [Line2D([], [], color=INK, lw=1.0, label="Observed")] + [handle(model=m, marker=False, lw=0.8) for m in models]
+    if any(i.get("nwm") is not None for i in items):
+        hs.append(Line2D([], [], color="0.55", ls=(0, (1, 1)), lw=0.9, label="National Water Model v2.1"))
+    legend_above(fig, hs)
+    cap = ("Hourly simulations, shown as daily means, in one gauged basin of each regime: the basin whose NSE of the "
+           f"reference model ({short(items[0]['reference'])}) is the median of its regime, over the test water year "
+           "with the highest observed flow. Seed ensembles of the main comparison.")
+    return save(fig, ctx, "fig_hydrographs_by_regime", cap)
+
+
 def fig_hydrographs(ctx, res):
     import matplotlib.dates as mdates
     from matplotlib.lines import Line2D
-    out = []
+    out = fig_regime_hydrographs(ctx, res)
     for r, info in (ctx.hydrographs or {}).items():
+        if r.startswith("regime_"):
+            continue
         series = info.get("series") or {}
         if not series:
             continue
