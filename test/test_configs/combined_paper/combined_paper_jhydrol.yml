@@ -92,6 +92,7 @@ model:
   persistent_gap_handling: carry
   validate_every: 1            # every epoch, on every training basin: validation curves give the time to
   validate_n_random_basins: all  #   reach a given accuracy (reviewer: 'validate on all training basins')
+  save_results_float32: true   # predictions stored in single precision: about 35 GB instead of 70 GB for the study
   num_workers: 8
   metrics: [NSE, KGE]
 

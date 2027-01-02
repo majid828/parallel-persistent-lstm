@@ -960,6 +960,11 @@ class Config(object):
         return self._cfg.get("non_overlapping_sequences", False)
 
     @property
+    def save_results_float32(self) -> bool:
+        """If True, the tester stores the observed and simulated series of the results pickle in single precision."""
+        return bool(self._cfg.get("save_results_float32", False))
+
+    @property
     def train_sample_fraction(self) -> float:
         """Share of the valid training samples to keep (drawn once, reproducibly from the seed); 1.0 keeps all. Only
         the training period of non-persistent models is thinned; validation and test always use every sample."""

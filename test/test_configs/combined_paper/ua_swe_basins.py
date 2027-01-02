@@ -21,8 +21,46 @@ import numpy as np
 import pandas as pd
 
 
+def read_shapefile_polygons(shp: Path):
+    """[(attributes, list of (N, 2) rings)] of a polygon shapefile (.shp with its .dbf), read without any GIS library
+    (ESRI Shapefile Technical Description, 1998): a small reader for the CAMELS basin outlines."""
+    import struct
+    dbf = shp.with_suffix(".dbf")
+    raw = dbf.read_bytes()
+    n_rec, header_len, rec_len = struct.unpack("<IHH", raw[4:12])
+    fields, pos = [], 32
+    while raw[pos] != 0x0D:
+        name = raw[pos:pos + 11].split(b"\0")[0].decode("latin-1")
+        fields.append((name, raw[pos + 16]))
+        pos += 32
+    records = []
+    for i in range(n_rec):
+        row = raw[header_len + i * rec_len + 1:header_len + (i + 1) * rec_len]     # first byte: deletion flag
+        out, k = {}, 0
+        for name, width in fields:
+            out[name] = row[k:k + width].decode("latin-1").strip()
+            k += width
+        records.append(out)
+    data = shp.read_bytes()
+    shapes, pos = [], 100
+    while pos + 8 <= len(data):
+        length = struct.unpack(">i", data[pos + 4:pos + 8])[0] * 2
+        content = data[pos + 8:pos + 8 + length]
+        pos += 8 + length
+        stype = struct.unpack("<i", content[:4])[0]
+        if stype not in (5, 15, 25):                  # polygon (Z, M): x, y only
+            shapes.append([])
+            continue
+        n_parts, n_points = struct.unpack("<ii", content[36:44])
+        parts = list(struct.unpack(f"<{n_parts}i", content[44:44 + 4 * n_parts])) + [n_points]
+        pts = np.frombuffer(content[44 + 4 * n_parts:44 + 4 * n_parts + 16 * n_points], dtype="<f8").reshape(-1, 2)
+        shapes.append([pts[parts[j]:parts[j + 1]] for j in range(n_parts)])
+    return list(zip(records, shapes))
+
+
 def read_polygons(shapefile: Path, basins: list) -> dict:
-    """{basin: list of (N, 2) lon/lat rings} from the CAMELS shapefile (geopandas if installed, else pyshp)."""
+    """{basin: list of (N, 2) lon/lat rings} from the CAMELS shapefile (geopandas if installed, else the reader
+    above; the CAMELS outlines are in geographic coordinates, which is checked)."""
     want = set(basins)
     out = {}
     try:
@@ -37,17 +75,20 @@ def read_polygons(shapefile: Path, basins: list) -> dict:
         return out
     except ImportError:
         pass
-    import shapefile                               # pyshp; the CAMELS shapefile is in geographic coordinates
-    r = shapefile.Reader(str(shapefile))
-    names = [f[0].lower() for f in r.fields[1:]]
-    k = next(i for i, n in enumerate(names) if n in ("hru_id", "gage_id", "gauge_id"))
-    for rec, shp in zip(r.records(), r.shapes()):
-        b = str(int(rec[k])).zfill(8)
-        if b not in want:
+    prj = shapefile.with_suffix(".prj")
+    if prj.is_file() and "PROJCS" in prj.read_text(errors="ignore").upper():
+        raise SystemExit(f"{shapefile} is in projected coordinates; install geopandas, or use a geographic copy.")
+    for rec, rings in read_shapefile_polygons(Path(shapefile)):
+        key = next((k for k in rec if k.lower() in ("hru_id", "gage_id", "gauge_id")), None)
+        if key is None or not rings or not rec[key]:
             continue
-        pts = np.asarray(shp.points)
-        parts = list(shp.parts) + [len(pts)]
-        out[b] = [pts[parts[i]:parts[i + 1]] for i in range(len(parts) - 1)]
+        b = str(int(float(rec[key]))).zfill(8)
+        if b in want:
+            out[b] = rings
+    allp = np.vstack([r for rings in out.values() for r in rings]) if out else np.zeros((0, 2))
+    if len(allp) and not (-130 < allp[:, 0].min() and allp[:, 0].max() < -60 and 20 < allp[:, 1].min()
+                          and allp[:, 1].max() < 55):
+        raise SystemExit("the basin outlines are not in longitude/latitude over the conterminous US")
     return out
 
 
