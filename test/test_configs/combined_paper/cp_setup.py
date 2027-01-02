@@ -388,6 +388,7 @@ def nh_config(spec: Spec, seed: int, cfg: dict, n_train: int, diag: Optional[dic
         # 'all': every training basin (more than n_train: NeuralHydrology then takes them all)
         "validate_n_random_basins": (n_train + 1 if str(m["validate_n_random_basins"]).lower() == "all"
                                      else int(m["validate_n_random_basins"])),
+        **({"save_results_float32": True} if m.get("save_results_float32") else {}),
         "num_workers": int(m["num_workers"]),
         "seed": int(seed),
     }
@@ -662,6 +663,7 @@ def draw_regime_basins(cfg: dict, eligible: List[str], out_dir: Path):
     ok = table[needed].notna().all(axis=1) if needed else pd.Series(True, index=table.index)
     pool = [b for b in eligible if ok.get(b, False)]
     dropped = [b for b in eligible if b not in set(pool)]
+    n_complete = len(pool)
     incomplete = rs.get("incomplete_group")
     if incomplete and dropped:
         # basins without a value for a rule attribute (memory_days: too little training-period discharge) are kept
@@ -725,7 +727,7 @@ def draw_regime_basins(cfg: dict, eligible: List[str], out_dir: Path):
     rows.index.name = "basin"
     rows.reset_index().to_csv(Path(out_dir) / "basin_lists" / "regimes.csv", index=False)
     how = (f"Regime study: {len(train) + len(held)} basins in {len(rs['groups'])} mutually exclusive groups (each basin "
-           f"belongs to the first group whose bounds it meets; percentile bounds are over the {len(pool)} eligible "
+           f"belongs to the first group whose bounds it meets; percentile bounds are over the {n_complete} eligible "
            f"basins); within a group the basins are spread evenly over {key_name or 'a random order'} (one random "
            f"basin from each of equal-sized strata; seed {HOLDOUT_SEED}). memory_days and acf_365 come from the "
            f"training-period discharge only.\n" + "\n".join(lines)

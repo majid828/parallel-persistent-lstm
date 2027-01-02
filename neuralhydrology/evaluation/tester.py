@@ -1018,6 +1018,17 @@ class BaseTester(object):
             LOGGER.info(f"Stored metrics at {metrics_file}")
 
         if results is not None:
+            if getattr(self.cfg, "save_results_float32", False):
+                # half the disk space: observations and simulations stored in single precision (about 7 digits)
+                for basin_results in results.values():
+                    for freq_results in basin_results.values():
+                        xr = freq_results.get("xr") if isinstance(freq_results, dict) else None
+                        if xr is not None:
+                            xr = xr.copy()
+                            for v in list(xr.data_vars):
+                                if xr[v].dtype == "float64":
+                                    xr[v] = xr[v].astype("float32")
+                            freq_results["xr"] = xr
             result_file = parent_directory / f"{self.period}_results.p"
             with result_file.open("wb") as fp:
                 pickle.dump(results, fp)
