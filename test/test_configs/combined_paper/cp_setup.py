@@ -339,7 +339,7 @@ def updates_per_epoch(spec: Spec, cfg: dict, n_train: int) -> int:
     m = cfg["model"]
     days = n_days(cfg["periods"]["train"])
     if spec.strategy in ("fssts", "mts"):
-        return math.ceil(n_train * days / int(m["fssts_batch_size"]))
+        return math.ceil(n_train * days * spec.frac / 100 / int(m["fssts_batch_size"]))
     e = effective(spec, cfg)
     windows = train_steps(cfg, e.resolution) // e.length
     if spec.strategy == "homogeneous":
@@ -1101,7 +1101,7 @@ def run_cost_minutes(spec: Spec, cfg: dict, n_train: int) -> float:
     upd = updates_per_epoch(spec, cfg, n_train)
     e = effective(spec, cfg)
     if spec.strategy in ("fssts", "mts"):
-        samples = n_train * days
+        samples = n_train * days * spec.frac / 100
         steps = e.length if spec.strategy == "fssts" else 365 + 336
     else:
         samples = n_train * (train_steps(cfg, e.resolution) // e.length)

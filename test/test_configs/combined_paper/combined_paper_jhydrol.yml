@@ -116,8 +116,7 @@ tests:
         - "homog-d365x1{+lrd3,,+lrx3}"
         - "par-d365-all{+lrd3,,+lrx3}"
       hourly:
-        - "fssts-h4320{+lrd3,,+lrx3}"
-        - "fssts-h8760{+lrd3,,+lrx3}"
+        - "fssts-h4320{+lrd3,,+lrx3}"    # its choice also serves fssts-h8760 (same network and batch; 26 h a run)
         - "homog-h4320x1{+lrd3,,+lrx3}"
         - "homog-h4320x2{+lrd3,,+lrx3}"
         - "par-h4320-all{+lrd3,,+lrx3}"
